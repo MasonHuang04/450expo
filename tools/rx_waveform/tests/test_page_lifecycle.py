@@ -8,7 +8,7 @@ from unittest import TestCase, mock
 
 from playwright.sync_api import expect, sync_playwright
 
-from rx_protocol import demo_frame
+from rx_protocol import Frame, FrameParser, demo_frame, encode_frame
 from rx_viewer import Session, make_handler
 from viewer_page_lease import PAGE_CLOSE_GRACE_S, PAGE_TIMEOUT_S, PageLeases
 
@@ -32,6 +32,36 @@ class SerialFixture:
 
 
 class OriginalViewerTest(TestCase):
+    def test_fixed33_method_packet_window_and_page_labels(self):
+        session = Session()
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(session))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.launch(channel="chrome", headless=True)
+                try:
+                    page = browser.new_page()
+                    page.goto(f"http://127.0.0.1:{server.server_port}/")
+                    for method, window in ((10, "Hann"), (11, "Kaiser β=4")):
+                        frame = Frame(method, 31250, 0x2E, (10, 100, -80, 20)*256,
+                            chirp_start_hz=38000, chirp_end_hz=42000, chirp_duration_us=20000,
+                            adc_sample_rate_hz=500000, sound_speed_mm_s=343000,
+                            algorithm=method, payload_format=1, samples_q=(30, 60, 90, 25)*256,
+                            temperature_centi_c=2500, beat_millihz=350000, range_candidate_mm=300)
+                        decoded = FrameParser().feed(encode_frame(frame))
+                        self.assertEqual(len(decoded), 1)
+                        self.assertEqual(decoded[0].algorithm, method)
+                        with session.lock:
+                            session.frame = decoded[0]
+                            session.revision += 1
+                        expect(page.locator("#methodinfo")).to_have_text(f"MCU · {window} · FFT + 局部 CZT (33)")
+                        self.assertEqual(session.snapshot()["frame"]["spectrum_window"], window)
+                finally:
+                    browser.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_idle_port_released_after_page_timeout_and_data_preserved(self):
         clock = [100.0]
         session = Session()

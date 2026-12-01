@@ -72,8 +72,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gcc", default="arm-none-eabi-gcc",
                         help="compiler on PATH or the full path to arm-none-eabi-gcc")
-    parser.add_argument("--method", type=int, choices=range(10),
-                        help="override APP_CHIRP_METHOD for this build (0..9)")
+    parser.add_argument("--method", type=int, choices=range(12),
+                        help="override APP_CHIRP_METHOD for this build (0..11)")
     parser.add_argument("--czt-points", type=int,
                         help="override direct local CZT points for methods 2/5 (2..1025; 33 restores the old grid)")
     parser.add_argument("--output", type=Path,

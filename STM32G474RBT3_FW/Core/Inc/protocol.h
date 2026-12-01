@@ -16,6 +16,12 @@
 #define RX_PROTOCOL_PAYLOAD_IQ_S16  1u
 #define RX_PROTOCOL_ALGORITHM_KAISER4_FFT_LOG 4u
 
+/* UART distance result: magic, sequence, range in micrometres, CRC16. */
+#define RX_DISTANCE_MAGIC 0x5244u /* Bytes 'D', 'R'. */
+#define RX_DISTANCE_PACKET_SIZE 12u
+#define RX_DISTANCE_INVALID UINT32_MAX
+#define RX_DISTANCE_DEADLINE_MISS (UINT32_MAX - 1u)
+
 #define RX_PROTOCOL_FLAG_CLIPPED 0x0001u
 #define RX_PROTOCOL_FLAG_TX_RX   0x0002u
 #define RX_PROTOCOL_FLAG_CHIRP   0x0004u
@@ -49,7 +55,7 @@ typedef struct {
     uint32_t sound_speed_mm_s;
     int32_t temperature_centi_c; /* Meaningful only with TEMP_COMPENSATED. */
     uint16_t payload_format;
-    uint16_t algorithm; /* CHIRP_METHOD_* ID, 0 through 9. */
+    uint16_t algorithm; /* CHIRP_METHOD_* ID, 0 through 11. */
 } RxProtocolHeaderV4;
 
 size_t protocol_encode_header_v4(uint8_t *output, size_t capacity,
@@ -57,6 +63,8 @@ size_t protocol_encode_header_v4(uint8_t *output, size_t capacity,
 
 uint16_t protocol_crc16(const uint8_t *data, size_t length);
 uint16_t protocol_crc16_update(uint16_t crc, const uint8_t *data, size_t length);
+void protocol_encode_distance(uint8_t output[RX_DISTANCE_PACKET_SIZE],
+                              uint32_t sequence, uint32_t range_um);
 size_t protocol_encode_header(uint8_t *output, size_t capacity,
                               const RxProtocolHeader *header);
 bool protocol_decode_header(const uint8_t *input, size_t length,

@@ -23,6 +23,7 @@ class SerialFixture:
         self.next_frame = None
         self.sequence = 0
         self.closed = False
+        self.algorithm = 4
 
     @property
     def in_waiting(self):
@@ -55,7 +56,7 @@ class SerialFixture:
                 (10, 100, -80, 20) * 256 if iq else (2048, 0, 4095, 2200) * 4096,
                 tx_start_sample=1, chirp_start_hz=38000, chirp_end_hz=42000,
                 chirp_duration_us=20000, adc_sample_rate_hz=500000, sound_speed_mm_s=343000,
-                algorithm=4, payload_format=int(iq), samples_q=(30, 60, 90, 25) * 256 if iq else (),
+                algorithm=self.algorithm, payload_format=int(iq), samples_q=(30, 60, 90, 25) * 256 if iq else (),
                 temperature_centi_c=3100, beat_millihz=350000, dsp_cycles=8120000,
                 range_candidate_mm=300,
             )
@@ -113,6 +114,7 @@ class WebViewerTest(TestCase):
         page.locator("#continuous").click()
         expect(page.locator("#source")).to_contain_text("仅距离")
         expect(page.locator("#distance")).to_contain_text("250.25 mm")
+        expect(page.locator("#methodinfo")).to_have_text("算法信息未随本帧上报。")
         page.wait_for_function(r"""() =>
             Number(document.querySelector('#frameinfo').textContent.match(/帧 (\d+)/)?.[1]) >= 21""")
         rate = float(page.locator("#frameinfo").inner_text().split()[-2])
@@ -142,6 +144,11 @@ class WebViewerTest(TestCase):
         expect(page.locator("#wavepanel")).to_be_visible()
         expect(page.locator("#spectrumpanel")).to_be_visible()
         self.assertEqual(link.commands[-1], b"c")
+        for method, window in ((10, "Hann"), (11, "Kaiser β=4")):
+            link.algorithm = method
+            page.locator("#acquire").click()
+            expect(page.locator("#methodinfo")).to_have_text(f"MCU · {window} · FFT + 局部 CZT (33)")
+            self.assertEqual(session.snapshot()["frame"]["spectrum_window"], window)
         page.locator("#mode").select_option("chirp_raw")
         page.locator("#acquire").click()
         expect(page.locator("#frameinfo")).to_contain_text("16384 个 ADC 点")

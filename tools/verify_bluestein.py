@@ -64,13 +64,28 @@ API int process(const uint16_t *adc, uint32_t method, uint32_t speed,
     out[23]=result.method_beat_millihz[8]; out[24]=result.method_range_mm[8];
     out[25]=result.method_beat_millihz[9]; out[26]=result.method_range_mm[9];
 #endif
+#ifdef CHIRP_METHOD_HANN_CZT_33
+    out[27]=result.method_beat_millihz[10]; out[28]=result.method_range_mm[10];
+    out[29]=result.method_beat_millihz[11]; out[30]=result.method_range_mm[11];
+#endif
     return ok;
 }
 API uint32_t direct_points(void) { return CHIRP_CZT_POINTS; }
+API uint32_t bluestein_points(void) {
+#ifdef WITH_BLUESTEIN
+    return CHIRP_BLUESTEIN_POINTS;
+#else
+    return 0u;
+#endif
+}
 #ifdef WITH_BLUESTEIN
 API uint32_t direct_peak(const int16_t *iq,int bin,uint32_t low,uint32_t high,uint32_t kaiser) {
     for (unsigned i=0;i<2048;i++) chirp_baseband_iq[i]=iq[i];
+#ifdef CHIRP_METHOD_HANN_CZT_33
+    return chirp_czt_dense_frequency_millihz(bin,31250,low,high,kaiser!=0,CHIRP_CZT_POINTS);
+#else
     return chirp_czt_dense_frequency_millihz(bin,31250,low,high,kaiser!=0);
+#endif
 }
 API void coefficients(int16_t *out,uint32_t kaiser) {
     for(unsigned n=0;n<1024;n++) out[n]=(int16_t)chirp_window_q15(n,kaiser!=0);
@@ -106,7 +121,7 @@ API int null_inputs(void) {
 """
 
 
-def build_bridge(folder, gcc, baseline_ref=None, czt_points=None):
+def build_bridge(folder, gcc, baseline_ref=None, czt_points=None, bluestein_points=None):
     folder.mkdir()
     if baseline_ref:
         for relative in ("Src/rx_processing.c", "Inc/rx_processing.h",
@@ -120,6 +135,18 @@ def build_bridge(folder, gcc, baseline_ref=None, czt_points=None):
         for name in ("rx_processing.h", "chirp_bluestein.h", "rx_processing_tables.h",
                      "kaiser_window_q15.h"):
             shutil.copy2(CORE / "Inc" / name, folder / name)
+        twiddles = CORE / "Inc/bluestein_twiddles.h"
+        if twiddles.is_file():
+            shutil.copy2(twiddles, folder / twiddles.name)
+        if bluestein_points is not None:
+            # Only the temporary verification snapshot is altered; the tested
+            # implementation stays the same while reproducing an earlier grid.
+            header = folder / "chirp_bluestein.h"
+            value, changed = re.subn(r"(?m)^#define CHIRP_BLUESTEIN_POINTS \d+u$",
+                f"#define CHIRP_BLUESTEIN_POINTS {bluestein_points}u",
+                header.read_text(encoding="utf-8"))
+            assert changed == 1
+            header.write_text(value, encoding="utf-8")
     source = folder / "bridge.c"
     source.write_text(BRIDGE, encoding="utf-8")
     binary = folder / ("dsp.dll" if os.name == "nt" else "dsp.so")
@@ -141,6 +168,8 @@ def build_bridge(folder, gcc, baseline_ref=None, czt_points=None):
     library.process.restype = ct.c_int
     library.direct_points.argtypes = []
     library.direct_points.restype = ct.c_uint32
+    library.bluestein_points.argtypes = []
+    library.bluestein_points.restype = ct.c_uint32
     if not baseline_ref:
         library.direct_peak.argtypes = [i16, ct.c_int, ct.c_uint32, ct.c_uint32, ct.c_uint32]
         library.direct_peak.restype = ct.c_uint32
@@ -158,7 +187,7 @@ def build_bridge(folder, gcc, baseline_ref=None, czt_points=None):
 
 
 def process(library, adc, method, speed=343000):
-    out, iq = np.zeros(27, np.uint32), np.empty(2048, np.int16)
+    out, iq = np.zeros(31, np.uint32), np.empty(2048, np.int16)
     ok = library.process(adc, method, speed, out, iq)
     return ok, out, iq
 

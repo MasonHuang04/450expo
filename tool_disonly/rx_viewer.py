@@ -206,7 +206,7 @@ class Session:
         payload["range_precise_mm"] = range_precise_mm(frame)
         if frame.payload_format == 1:
             x = np.asarray(frame.samples) + 1j * np.asarray(frame.samples_q)
-            hann = frame.algorithm in (0, 1, 2, 7, 9)
+            hann = frame.algorithm in (0, 1, 2, 7, 9, 10)
             window = np.hanning(len(x)) if hann else np.kaiser(len(x), 4)
             power = np.abs(np.fft.fft(x * window)) ** 2
             bins = np.arange(len(x) // 2 + 1)
@@ -233,7 +233,7 @@ class Session:
                     "timestamp_s": self.distance_started + record.elapsed_s,
                     "sequence": record.sequence, "range_mm": record.distance_mm,
                     "valid": record.distance_mm is not None, "status": record.status,
-                    "algorithm": 4,
+                    "algorithm": 65535,  # The 12-byte distance packet has no method ID.
                 } for record in list(self.io.history)[-HISTORY_LIMIT:]]
                 if history:
                     frame = {"kind": "distance", **history[-1]}

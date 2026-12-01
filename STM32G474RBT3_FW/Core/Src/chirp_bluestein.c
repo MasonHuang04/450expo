@@ -1,5 +1,6 @@
 #include "chirp_bluestein.h"
 #include "rx_processing.h"
+#include "bluestein_twiddles.h"
 #include <math.h>
 #include <stddef.h>
 #include <string.h>
@@ -17,6 +18,11 @@ _Static_assert(CHIRP_BLUESTEIN_DENSE_POINTS <= CHIRP_DSP_FFT_SIZE &&
 
 static float bluestein_signal[2u * BLUESTEIN_FFT_SIZE];
 static float bluestein_kernel[2u * BLUESTEIN_FFT_SIZE];
+/* Kernel coefficients depend only on grid spacing and output length, never
+   on the captured samples, selected window, or coarse-peak start frequency. */
+static double kernel_step_turns;
+static uint32_t kernel_points;
+static bool kernel_ready;
 
 static void unit_phasor(double turns, float *real, float *imaginary)
 {
@@ -44,9 +50,11 @@ static void fft_2048(float *data, bool inverse)
 
     for (uint32_t length = 2u; length <= BLUESTEIN_FFT_SIZE; length <<= 1u) {
         const uint32_t half = length >> 1u;
+        const uint32_t stride = BLUESTEIN_FFT_SIZE / length;
         for (uint32_t k = 0u; k < half; ++k) {
-            float wr, wi;
-            unit_phasor((inverse ? 1.0 : -1.0) * k / length, &wr, &wi);
+            const float wr = bluestein_twiddles[2u * k * stride];
+            const float forward_wi = bluestein_twiddles[2u * k * stride + 1u];
+            const float wi = inverse ? -forward_wi : forward_wi;
             for (uint32_t even = k; even < BLUESTEIN_FFT_SIZE; even += length) {
                 const uint32_t odd = even + half;
                 const float ar = data[2u * even], ai = data[2u * even + 1u];
@@ -74,7 +82,9 @@ static void bluestein_transform(const int16_t *iq, const int16_t *window_q15,
                                 double start_turns, double step_turns, uint32_t points)
 {
     memset(bluestein_signal, 0, sizeof(bluestein_signal));
-    memset(bluestein_kernel, 0, sizeof(bluestein_kernel));
+    const bool rebuild_kernel = !kernel_ready || kernel_step_turns != step_turns ||
+                                kernel_points != points;
+    if (rebuild_kernel) memset(bluestein_kernel, 0, sizeof(bluestein_kernel));
     for (uint32_t n = 0u; n < CHIRP_DSP_FFT_SIZE; ++n) {
         float wr, wi;
         const double quadratic = 0.5 * step_turns * n * n;
@@ -85,19 +95,26 @@ static void bluestein_transform(const int16_t *iq, const int16_t *window_q15,
         bluestein_signal[2u * n] = real * wr - imaginary * wi;
         bluestein_signal[2u * n + 1u] = real * wi + imaginary * wr;
 
-        unit_phasor(quadratic, &wr, &wi);
-        if (n < points) {
-            bluestein_kernel[2u * n] = wr;
-            bluestein_kernel[2u * n + 1u] = wi;
-        }
-        if (n != 0u) {
-            bluestein_kernel[2u * (BLUESTEIN_FFT_SIZE - n)] = wr;
-            bluestein_kernel[2u * (BLUESTEIN_FFT_SIZE - n) + 1u] = wi;
+        if (rebuild_kernel) {
+            unit_phasor(quadratic, &wr, &wi);
+            if (n < points) {
+                bluestein_kernel[2u * n] = wr;
+                bluestein_kernel[2u * n + 1u] = wi;
+            }
+            if (n != 0u) {
+                bluestein_kernel[2u * (BLUESTEIN_FFT_SIZE - n)] = wr;
+                bluestein_kernel[2u * (BLUESTEIN_FFT_SIZE - n) + 1u] = wi;
+            }
         }
     }
 
     fft_2048(bluestein_signal, false);
-    fft_2048(bluestein_kernel, false);
+    if (rebuild_kernel) {
+        fft_2048(bluestein_kernel, false);
+        kernel_step_turns = step_turns;
+        kernel_points = points;
+        kernel_ready = true;
+    }
     for (uint32_t k = 0u; k < BLUESTEIN_FFT_SIZE; ++k) {
         const float ar = bluestein_signal[2u * k], ai = bluestein_signal[2u * k + 1u];
         const float br = bluestein_kernel[2u * k], bi = bluestein_kernel[2u * k + 1u];

@@ -40,6 +40,15 @@ uint16_t protocol_crc16_update(uint16_t crc, const uint8_t *data, size_t length)
     return crc;
 }
 
+void protocol_encode_distance(uint8_t output[RX_DISTANCE_PACKET_SIZE],
+                              uint32_t sequence, uint32_t range_um)
+{
+    put_u16_le(output, RX_DISTANCE_MAGIC);
+    put_u32_le(output + 2, sequence);
+    put_u32_le(output + 6, range_um);
+    put_u16_le(output + 10, protocol_crc16(output, 10u));
+}
+
 size_t protocol_encode_header(uint8_t *output, size_t capacity,
                               const RxProtocolHeader *header)
 {

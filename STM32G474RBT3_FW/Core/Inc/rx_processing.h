@@ -9,14 +9,15 @@
 #define CHIRP_DSP_FFT_SIZE 1024u
 #define CHIRP_DSP_OUTPUT_SAMPLES 1024u
 /* Methods 2/5 directly evaluate this many local DFT/CZT frequencies.
-   257 points give 256 intervals; set 33 to restore the original grid.
+   65 points give 64 intervals; 33/257 remain optional compile-time grids.
    Runtime grows approximately linearly with this value; workspace is unchanged. */
 #ifndef CHIRP_CZT_POINTS
-#define CHIRP_CZT_POINTS 257u
+#define CHIRP_CZT_POINTS 65u
 #endif
 #if CHIRP_CZT_POINTS < 2u || CHIRP_CZT_POINTS > 1025u
 #error "CHIRP_CZT_POINTS must be in 2..1025"
 #endif
+#define CHIRP_CZT_FIXED33_POINTS 33u
 /* These IDs index the result arrays and match the UART v4 algorithm field. */
 #define CHIRP_METHOD_HANN_BIN 0u
 #define CHIRP_METHOD_HANN_LOG 1u
@@ -28,7 +29,9 @@
 #define CHIRP_METHOD_HANN_BLUESTEIN 7u
 #define CHIRP_METHOD_KAISER_BLUESTEIN_1024 8u
 #define CHIRP_METHOD_HANN_BLUESTEIN_1024 9u
-#define CHIRP_DSP_METHOD_COUNT 10u
+#define CHIRP_METHOD_HANN_CZT_33 10u
+#define CHIRP_METHOD_KAISER_CZT_33 11u
+#define CHIRP_DSP_METHOD_COUNT 12u
 /* The FFT search band is calculated from the configured range limits and
    chirp slope; 0.1..1.5 m is approximately 117..1749 Hz at 343 m/s. */
 
@@ -41,7 +44,7 @@ typedef struct {
     uint16_t peak_bin;
     bool valid;
     /* Order: Hann bin/log/CZT, Kaiser beta=4 bin/log/CZT,
-       Kaiser/Hann Bluestein 257, Kaiser/Hann Bluestein 1024.
+       Kaiser/Hann Bluestein 65, Kaiser/Hann Bluestein 1024, Hann/Kaiser local CZT 33.
        The six-method comparison entry points populate slots 0..5 only. */
     uint32_t method_beat_millihz[CHIRP_DSP_METHOD_COUNT];
     uint32_t method_range_mm[CHIRP_DSP_METHOD_COUNT];
@@ -79,8 +82,9 @@ bool chirp_dsp_process_mm_s(const uint16_t *samples, uint32_t count,
 
 /* Live ranging with one window and one selected peak estimator.
    The coarse FFT bin is also populated for the selected window.
-   Methods 2/5 use CHIRP_CZT_POINTS direct DFT samples (default 257).
-   Methods 6/7 use Kaiser beta=4/Hann and a 257-point Bluestein CZT near that bin.
+   Methods 2/5 use CHIRP_CZT_POINTS direct DFT samples (default 65).
+   Methods 10/11 use Hann/Kaiser with a fixed 33-point direct DFT grid.
+   Methods 6/7 use Kaiser beta=4/Hann and a 65-point Bluestein CZT near that bin.
    Methods 8/9 use the same windows with 1024 fine-search points. */
 bool chirp_dsp_process_method_mm_s(const uint16_t *samples, uint32_t count,
     uint32_t sample_rate_hz, uint32_t tx_start_sample, uint32_t chirp_start_hz,

@@ -4,7 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define CHIRP_BLUESTEIN_POINTS 257u
+#define CHIRP_BLUESTEIN_POINTS 65u
 #define CHIRP_BLUESTEIN_DENSE_POINTS 1024u
 
 /* 1024 interleaved I/Q samples and 1024 Q15 window coefficients.

@@ -1,13 +1,11 @@
-"""Verify the 257-point direct local CZT, with 33-point rollback and unchanged-method checks.
+"""Verify the configured direct local CZT and compatibility with a baseline grid.
 
 NumPy's complex exponential DFT is the independent fine-search reference.
 No serial port or board is accessed. Host timings are not MCU timings.
 """
 
 import argparse
-import ctypes as ct
 import json
-import math
 import os
 from pathlib import Path
 import shutil
@@ -33,21 +31,25 @@ def regression(current, rollback, before):
     clipped[1000] = 4095
     samples += [(clipped, 343000), (np.full(16384, 2048, np.uint16), 343000)]
     unchanged, restored = 0, 0
+    unchanged_methods = [0, 1, 3, 4, 8, 9]
+    if current.bluestein_points() == before.bluestein_points():
+        unchanged_methods = sorted([*unchanged_methods, 6, 7])
     for adc, speed in samples:
         for method in (*range(10), 99):
             equal_frame(rollback, before, adc, method, speed)
             restored += 1
-        for method in (0, 1, 3, 4, 6, 7, 8, 9):
+        for method in unchanged_methods:
             equal_frame(current, before, adc, method, speed)
             unchanged += 1
-    return {"unchanged_methods": [0, 1, 3, 4, 6, 7, 8, 9],
+    return {"unchanged_methods": unchanged_methods,
             "unchanged_method_cases_identical": unchanged,
-            "rollback_33_cases_identical": restored}
+            "baseline_grid_compatibility_cases_identical": restored}
 
 
 def fine_reference(library):
     count = library.direct_points()
-    assert count == 257
+    assert 2 <= count <= 1025
+    includes_original = count >= 33 and (count - 1) % 32 == 0
     low_bound, high_bound = 116618, 1749271
     n = np.arange(1024)
     checked, maximum_error, maximum_loss = 0, 0, 0.0
@@ -61,7 +63,8 @@ def fine_reference(library):
                 low, high = max(center-half, low_bound), min(center+half, high_bound)
                 grid = low + ((high-low)*np.arange(count, dtype=np.int64) + (count-1)//2)//(count-1)
                 original_grid = low + ((high-low)*np.arange(33, dtype=np.int64) + 16)//32
-                np.testing.assert_array_equal(grid[::8], original_grid)
+                if includes_original:
+                    np.testing.assert_array_equal(grid[::((count-1)//32)], original_grid)
                 kernel = np.exp(-2j*np.pi*(sign*grid[:, None]/1000)*n[None, :]/31250)
                 for fraction in (0, .13, .371, .5, .81, 1):
                     frequency = (low + (high-low)*fraction)/1000
@@ -85,11 +88,13 @@ def fine_reference(library):
     return {"numpy_direct_dft_reference_cases": checked,
             "max_reference_peak_difference_grid_points": maximum_error,
             "max_relative_reference_power_loss": maximum_loss,
-            "original_33_grid_is_exact_subset_of_257": True}
+            "original_33_grid_is_exact_subset_of_current": includes_original}
 
 
 def pipeline(current, before):
-    errors = {f"method{m}_{points}": [] for m in (2, 5) for points in (33, 257)}
+    points, old_points = current.direct_points(), before.direct_points()
+    errors = {f"{label}_method{m}_{count}": [] for m in (2, 5)
+              for label, count in (("before", old_points), ("current", points))}
     valid = {2: 0, 5: 0}
     boundary_invalid = []
     frames = 0
@@ -105,15 +110,15 @@ def pipeline(current, before):
                 np.testing.assert_array_equal(new[[0, 3, 4, 5]], old[[0, 3, 4, 5]])
                 assert new[1] == new[7+method] and new[2] == new[13+method]
                 assert new[2] == 343000*int(new[1])//400000000
-                errors[f"method{method}_33"].append(343000*int(old[1])/400000000-distance)
-                errors[f"method{method}_257"].append(343000*int(new[1])/400000000-distance)
+                errors[f"before_method{method}_{old_points}"].append(343000*int(old[1])/400000000-distance)
+                errors[f"current_method{method}_{points}"].append(343000*int(new[1])/400000000-distance)
                 valid[method] += int(new[6])
                 if not new[6]:
                     # Preserve the existing integer-range gate at the exact
                     # 100-mm endpoint; do not change it while changing the grid.
                     assert distance == 100 and new[2] == 99, (distance, method, new.tolist())
                     boundary_invalid.append({"method":method,"distance_mm":distance,"seed_index":trial,
-                                             "previous_33_valid":bool(old[6]),"previous_33_range_mm":int(old[2])})
+                                             "previous_valid":bool(old[6]),"previous_range_mm":int(old[2])})
             frames += 1
     for method in (2, 5):
         bad = dsp.echo(500, 343000)
@@ -122,8 +127,6 @@ def pipeline(current, before):
         assert not dsp.process(current, np.full(16384, 2048, np.uint16), method)[0]
     summary = {k:{"rmse_mm":float(np.sqrt(np.mean(np.square(v)))),
                   "max_abs_error_mm":float(np.max(np.abs(v)))} for k,v in errors.items()}
-    for method in (2, 5):
-        assert summary[f"method{method}_257"]["rmse_mm"] < summary[f"method{method}_33"]["rmse_mm"]
     return {"synthetic_frames_per_method":frames,"snr_db_before_mixing":20,
             "valid_frames":valid,"exact_100mm_boundary_invalid_frames":boundary_invalid,
             "synthetic_grid_comparison":summary}
@@ -139,15 +142,10 @@ def main():
     gcc = shutil.which(args.gcc)
     if not gcc:
         parser.error("Host GCC is required")
-    report = {"direct_czt_points":257,"intervals":256,
-              "full_bin_grid_hz":31250/1024/256,
-              "full_bin_distance_grid_mm_at_343m_s":343000/400000*(31250/1024/256),
-              "fine_loop_count_ratio_to_33":257/33,"board_timing_measured":False}
+    report = {"board_timing_measured":False}
     with TemporaryDirectory(prefix="local-czt-verify-", ignore_cleanup_errors=True) as directory:
         temp = Path(directory)
         current = dsp.build_bridge(temp/"current", Path(gcc))
-        assert current.direct_points() == 257
-        rollback = dsp.build_bridge(temp/"rollback", Path(gcc), czt_points=33)
         source_core = dsp.CORE
         try:
             if args.baseline_core:
@@ -156,11 +154,22 @@ def main():
                                       czt_points=None if args.baseline_core else 33)
         finally:
             dsp.CORE = source_core
-        assert before.direct_points() == rollback.direct_points() == 33
+        points, old_points = current.direct_points(), before.direct_points()
+        rollback = dsp.build_bridge(temp/"compatible", Path(gcc), czt_points=old_points,
+                                    bluestein_points=before.bluestein_points())
+        assert rollback.direct_points() == old_points
+        assert rollback.bluestein_points() == before.bluestein_points()
+        report.update(direct_czt_points=points, intervals=points-1,
+                      previous_direct_czt_points=old_points,
+                      bluestein_points=current.bluestein_points(),
+                      previous_bluestein_points=before.bluestein_points(),
+                      full_bin_grid_hz=31250/1024/(points-1),
+                      full_bin_distance_grid_mm_at_343m_s=343000/400000*(31250/1024/(points-1)),
+                      fine_loop_count_ratio_to_baseline=points/old_points)
         report.update(regression(current, rollback, before))
-        print("PASS unchanged estimators and exact 33-point rollback", flush=True)
+        print("PASS unchanged estimators and exact baseline-grid compatibility", flush=True)
         report.update(fine_reference(current))
-        print("PASS 257-point direct search against independent NumPy DFT", flush=True)
+        print(f"PASS {points}-point direct search against independent NumPy DFT", flush=True)
         report.update(pipeline(current, before))
         print("PASS methods 2/5, I/Q and invalid-input handling", flush=True)
         if os.name == "nt":

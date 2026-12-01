@@ -289,7 +289,7 @@ def main():
     gcc = shutil.which(args.gcc)
     if gcc is None:
         parser.error("Host GCC is required.")
-    core = Path(__file__).resolve().parents[1] / "STM32G474RBT3_FW/Core"
+    core = Path(__file__).resolve().parents[3] / "STM32G474RBT3_FW/Core"
     header = (core / "Inc/mcu_acquisition_control.h").read_text(encoding="utf-8")
     source = (core / "Src/mcu_acquisition_control.c").read_text(encoding="utf-8")
     config_names = "RX_SAMPLES|APP_CHIRP_START_HZ|APP_CHIRP_END_HZ|APP_CHIRP_DURATION_US|APP_CHIRP_MAX_RANGE_MM|APP_CHIRP_SIM_TX_MARKER_SAMPLE|APP_CHIRP_SIM_ECHO_PEAK_CODES"

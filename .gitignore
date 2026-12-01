@@ -1,4 +1,7 @@
 /build/
+/tool_disonly/firmware/build/
+/tool_disonly/firmware/.settings/language.settings.xml
+/tool_disonly/firmware/.settings/stm32cubeide.project.prefs
 /STM32G474RBT3_FW/Debug/
 /STM32G474RBT3_FW/Release/
 /.metadata/

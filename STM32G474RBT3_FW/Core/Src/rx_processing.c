@@ -72,7 +72,9 @@ static int16_t chirp_lookup_sin(uint32_t phase)
     const uint32_t fraction = (phase >> 8) & 0xFFFFu;
     const int32_t a = chirp_sine_q15[index];
     const int32_t b = chirp_sine_q15[(index + 1u) & 0xFFu];
-    const int64_t delta = (int64_t)(b - a) * fraction;
+    /* Adjacent entries in this 256-point sine table differ by at most 805.
+       805 * 65535 + 32768 fits int32_t; retain the exact Q15 rounding. */
+    const int32_t delta = (b - a) * (int32_t)fraction;
     int32_t value = a + (int32_t)((delta + 32768) >> 16);
     if (value > 32767) value = 32767;
     if (value < -32768) value = -32768;
@@ -219,13 +221,13 @@ static uint32_t chirp_log_interpolated_frequency_millihz(int32_t signed_bin,
     return (uint32_t)frequency_millihz;
 }
 
-/* Zoom-CZT-equivalent evaluation on the unit circle: directly evaluate
-   CHIRP_CZT_POINTS frequencies across the coarse peak's FFT-bin interval. */
+/* Zoom-CZT-equivalent evaluation on the unit circle: directly evaluate the
+   requested number of frequencies across the coarse peak's FFT-bin interval. */
 static uint32_t chirp_czt_dense_frequency_millihz(int32_t signed_bin,
                                                   uint32_t fft_rate_hz,
                                                   uint32_t min_beat_millihz,
                                                   uint32_t max_beat_millihz,
-                                                  bool kaiser)
+                                                  bool kaiser, uint32_t points)
 {
     const uint32_t center_hz_milli = chirp_bin_frequency_millihz(signed_bin, fft_rate_hz);
     const uint32_t half_bin_milli = (fft_rate_hz * 1000u) /
@@ -236,22 +238,25 @@ static uint32_t chirp_czt_dense_frequency_millihz(int32_t signed_bin,
     if (high > max_beat_millihz) high = max_beat_millihz;
     if (high <= low) return center_hz_milli;
 
+    /* The caller has consumed the coarse FFT. Reuse its 8-KiB workspace
+       for windowed I/Q; these values are identical for every fine frequency. */
+    chirp_load_fft_window(kaiser);
+
     const int32_t sign = (signed_bin < 0) ? -1 : 1;
     uint64_t best_power = 0u;
     uint32_t best_frequency = center_hz_milli;
-    for (uint32_t point = 0u; point < CHIRP_CZT_POINTS; ++point) {
+    for (uint32_t point = 0u; point < points; ++point) {
         const uint32_t frequency_millihz = low + (uint32_t)(((uint64_t)(high - low) * point +
-                                                              (CHIRP_CZT_POINTS - 1u) / 2u) /
-                                                             (CHIRP_CZT_POINTS - 1u));
+                                                              (points - 1u) / 2u) /
+                                                             (points - 1u));
         const int64_t signed_frequency = (int64_t)sign * frequency_millihz;
         const uint32_t phase_step = (uint32_t)((signed_frequency * 4294967296ll) /
                                                ((int64_t)fft_rate_hz * 1000ll));
         uint32_t phase = 0u;
         int64_t acc_re = 0, acc_im = 0;
         for (uint32_t n = 0u; n < CHIRP_DSP_FFT_SIZE; ++n) {
-            const int32_t window = chirp_window_q15(n, kaiser);
-            const int32_t in_i = (int32_t)(((int64_t)chirp_baseband_iq[2u*n] * window) >> 11u);
-            const int32_t in_q = (int32_t)(((int64_t)chirp_baseband_iq[2u*n+1u] * window) >> 11u);
+            const int32_t in_i = chirp_fft_interleaved[2u*n];
+            const int32_t in_q = chirp_fft_interleaved[2u*n+1u];
             const int32_t wr = chirp_lookup_cos(phase);
             const int32_t wi = chirp_lookup_sin(phase);
             acc_re += (int64_t)in_i * wr + (int64_t)in_q * wi;
@@ -376,7 +381,10 @@ static bool chirp_dsp_process_impl(const uint16_t *samples, uint32_t count,
                                  selected == CHIRP_METHOD_HANN_BLUESTEIN_1024;
     const bool run_bluestein = dense_bluestein || selected == CHIRP_METHOD_KAISER_BLUESTEIN ||
                                selected == CHIRP_METHOD_HANN_BLUESTEIN;
-    const uint32_t selected_window = run_bluestein ?
+    const bool run_czt33 = selected == CHIRP_METHOD_HANN_CZT_33 ||
+                           selected == CHIRP_METHOD_KAISER_CZT_33;
+    const uint32_t selected_window = run_czt33 ?
+        (uint32_t)(selected == CHIRP_METHOD_KAISER_CZT_33) : run_bluestein ?
         (uint32_t)(selected == CHIRP_METHOD_KAISER_BLUESTEIN ||
                    selected == CHIRP_METHOD_KAISER_BLUESTEIN_1024) :
         selected / CHIRP_METHODS_PER_WINDOW;
@@ -384,8 +392,9 @@ static bool chirp_dsp_process_impl(const uint16_t *samples, uint32_t count,
     const uint32_t past_last_window = compare_all ? 2u : selected_window + 1u;
     const bool run_log = compare_all || selected == CHIRP_METHOD_HANN_LOG ||
                          selected == CHIRP_METHOD_KAISER_LOG;
-    const bool run_czt = compare_all || selected == CHIRP_METHOD_HANN_CZT ||
+    const bool run_czt = compare_all || run_czt33 || selected == CHIRP_METHOD_HANN_CZT ||
                          selected == CHIRP_METHOD_KAISER_CZT;
+    const uint32_t direct_points = run_czt33 ? CHIRP_CZT_FIXED33_POINTS : CHIRP_CZT_POINTS;
     for (uint32_t window_index = first_window; window_index < past_last_window; ++window_index) {
         const bool kaiser = window_index == 1u;
         chirp_load_fft_window(kaiser);
@@ -395,16 +404,46 @@ static bool chirp_dsp_process_impl(const uint16_t *samples, uint32_t count,
         uint32_t band_count;
         if (!chirp_find_peak(fft_rate_hz, min_beat_millihz, max_beat_millihz,
                              &signed_bin, &peak_power, &band_count)) return false;
+        /* Read coarse-FFT diagnostics before direct CZT reuses its workspace. */
+        if (window_index == selected_window) {
+            uint32_t noise_count = 0u;
+            const uint32_t abs_peak_bin = (signed_bin < 0) ? (uint32_t)(-signed_bin) :
+                                          (uint32_t)signed_bin;
+            for (uint32_t k = 1u; k < CHIRP_HALF_FFT; ++k) {
+                if (!chirp_bin_in_band(k, fft_rate_hz, min_beat_millihz, max_beat_millihz)) continue;
+                const uint32_t delta = (k > abs_peak_bin) ? k - abs_peak_bin : abs_peak_bin - k;
+                if (delta <= 2u) continue;
+                const uint64_t pos = chirp_fft_power(k);
+                const uint64_t neg = chirp_fft_power(CHIRP_DSP_FFT_SIZE - k);
+                chirp_noise_powers[noise_count++] = (pos > neg) ? pos : neg;
+            }
+            if (noise_count == 0u) return false;
+            chirp_sort_power(chirp_noise_powers, noise_count);
+            const uint64_t median_power = chirp_noise_powers[noise_count / 2u];
+            if (median_power != 0u) {
+                const uint64_t ratio = (peak_power * 100u) / median_power;
+                result->peak_ratio_x100 = (ratio > UINT32_MAX) ? UINT32_MAX : (uint32_t)ratio;
+            }
+            result->peak_bin = (uint16_t)abs_peak_bin;
+        }
         const uint32_t base = window_index * CHIRP_METHODS_PER_WINDOW;
         const uint32_t bin_frequency = chirp_bin_frequency_millihz(signed_bin, fft_rate_hz);
         const uint32_t interpolated_frequency =
             run_log ? chirp_log_interpolated_frequency_millihz(signed_bin, fft_rate_hz) : 0u;
         const uint32_t dense_frequency = run_czt ?
             chirp_czt_dense_frequency_millihz(signed_bin, fft_rate_hz,
-                min_beat_millihz, max_beat_millihz, kaiser) : 0u;
+                min_beat_millihz, max_beat_millihz, kaiser, direct_points) : 0u;
         result->method_beat_millihz[base] = bin_frequency;
         result->method_beat_millihz[base + 1u] = interpolated_frequency;
-        result->method_beat_millihz[base + 2u] = dense_frequency;
+        result->method_beat_millihz[base + 2u] = run_czt33 ? 0u : dense_frequency;
+        if (run_czt33) {
+            /* Only this fixed-33 estimator ran; do not label its result as
+               the configurable method 2/5 (normally 65 points). */
+            result->method_beat_millihz[selected] = dense_frequency;
+            result->method_range_mm[selected] = (uint32_t)(
+                (uint64_t)sound_speed_mm_s * dense_frequency /
+                ((uint64_t)2u * slope_hz_s * 1000u));
+        }
         if (run_bluestein) {
             /* Use exactly the same Q15 coefficients for coarse and fine spectra.
                This 2-KiB local array fits within the reserved 16-KiB stack. */
@@ -432,27 +471,6 @@ static bool chirp_dsp_process_impl(const uint16_t *samples, uint32_t count,
                 ((uint64_t)2u * slope_hz_s * 1000u));
         }
 
-        if (window_index == selected_window) {
-            uint32_t noise_count = 0u;
-            const uint32_t abs_peak_bin = (signed_bin < 0) ? (uint32_t)(-signed_bin) :
-                                          (uint32_t)signed_bin;
-            for (uint32_t k = 1u; k < CHIRP_HALF_FFT; ++k) {
-                if (!chirp_bin_in_band(k, fft_rate_hz, min_beat_millihz, max_beat_millihz)) continue;
-                const uint32_t delta = (k > abs_peak_bin) ? k - abs_peak_bin : abs_peak_bin - k;
-                if (delta <= 2u) continue;
-                const uint64_t pos = chirp_fft_power(k);
-                const uint64_t neg = chirp_fft_power(CHIRP_DSP_FFT_SIZE - k);
-                chirp_noise_powers[noise_count++] = (pos > neg) ? pos : neg;
-            }
-            if (noise_count == 0u) return false;
-            chirp_sort_power(chirp_noise_powers, noise_count);
-            const uint64_t median_power = chirp_noise_powers[noise_count / 2u];
-            if (median_power != 0u) {
-                const uint64_t ratio = (peak_power * 100u) / median_power;
-                result->peak_ratio_x100 = (ratio > UINT32_MAX) ? UINT32_MAX : (uint32_t)ratio;
-            }
-            result->peak_bin = (uint16_t)abs_peak_bin;
-        }
         (void)band_count;
     }
     result->beat_millihz = result->method_beat_millihz[selected];

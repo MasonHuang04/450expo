@@ -44,36 +44,60 @@ python tools/build_firmware.py --gcc "<工具链 bin 目录>/arm-none-eabi-gcc.e
 
 ## 调整直接局部 CZT 的点数（方法 2、5）
 
-方法 2（Hann）和方法 5（Kaiser β=4）的局部 CZT 使用逐频点直接 DFT。`Core/Inc/rx_processing.h` 中的 `CHIRP_CZT_POINTS` 现在默认 **257**，设回 **33** 可恢复原网格。仍在粗 FFT 峰附近 ±0.5 bin 内搜索，输入仍为相同的 1024 对 I/Q；方法 0、1、3、4、6、7、8、9 的估计过程保持原样。
+方法 2（Hann）和方法 5（Kaiser β=4）的局部 CZT 使用逐频点直接 DFT。`Core/Inc/rx_processing.h` 中的 `CHIRP_CZT_POINTS` 现在默认 **65**。本次也把方法 6、7 的 `CHIRP_BLUESTEIN_POINTS` 直接改为 **65**，原算法编号保持不变，没有新增方法。方法 8、9 继续使用 1024 点 Bluestein。
 
-完整一个 FFT bin 内，33 点包含 32 个间隔，步长约 0.9537 Hz；257 点包含 256 个间隔，步长约 0.1192 Hz。按 343 m/s 换算，距离网格由约 0.8178 mm 变为约 0.1022 mm。这是网格间距，不是实际测距精度保证。
+仍在粗 FFT 峰附近 ±0.5 bin 内搜索，输入仍为相同的 1024 对 I/Q。完整一个 FFT bin 内，65 点包含 64 个间隔，步长约 0.4768 Hz，对应 343 m/s 下约 0.4089 mm 的距离网格。相比之前的 257 点（0.1192 Hz、0.1022 mm），网格间隔增大四倍。这是网格间距，不是实际测距精度保证。
 
-直接细搜的循环由 `33 × 1024` 次增至 `257 × 1024` 次，约为原来的 7.79 倍；工作区大小不随细搜点数增长。此处没有改成 Bluestein，也没有同时重写 FIR 或 FFT。新版本实板耗时尚未测量，不能据此声称整轮低于 100 ms。
+直接细搜的循环从 `257 × 1024` 次减少到 `65 × 1024` 次，约剩 25.3%；FIR、粗 FFT 等共有开销保持原样。Bluestein 的线性卷积长度为 `1024 + 65 - 1 = 1088`，仍需 2048 点 FFT，不能简单改成 1024 点，也不能期待耗时随输出点数下降四倍。本次没有重写估计器的计算流程。
+
+10 Hz 应验收从收发启动到结果输出完成的整轮最大耗时。ADC 窗口为 32.768 ms；仅距离模式的 12 字节结果在 115200/8N1 下约需 1.04 ms，留给 DSP 和其他控制的预算约为 66 ms。65 点版本尚未实板计时，不能据点数改动宣称已经达到 10 Hz。测试方式见 [仅距离查看器](tool_disonly/README.md)。
 
 ```powershell
-python tools/build_firmware.py --method 2 --czt-points 257 --output build/hann_local_czt257
-python tools/build_firmware.py --method 5 --czt-points 257 --output build/kaiser_local_czt257
+python tools/build_firmware.py --method 2 --czt-points 65 --output build/hann_local_czt65
+python tools/build_firmware.py --method 5 --czt-points 65 --output build/kaiser_local_czt65
 python tools/build_firmware.py --method 5 --czt-points 33 --output build/kaiser_local_czt33
 ```
 
-必要时加 `--gcc` 指定 Arm GCC。CubeIDE 中修改 `CHIRP_CZT_POINTS` 并选择 `APP_CHIRP_METHOD` 为 2 或 5 后再构建、下载。方法 6、7 本来就是 257 点 Bluestein；8、9 仍是 1024 点 Bluestein。仅修改直接 CZT 的点数不会改变正在选择的算法编号。
+必要时加 `--gcc` 指定 Arm GCC。CubeIDE 中选择 `APP_CHIRP_METHOD` 为 2 或 5 运行直接 CZT，为 6 或 7 运行普通 Bluestein；它们当前均为 65 点。仅修改点数不会改变正在选择的算法编号。
 
-网页仍显示“FFT + 局部 CZT”；现有帧头没有传递该算法的细搜点数，因此网页不能仅凭编号 2/5 判断板上是 33 点还是 257 点，要以实际下载的固件配置为准。
+网页仍沿用相应算法名称；现有帧头没有传递细搜点数，因此网页不能仅凭编号 2/5/6/7 判断板上是旧点数还是 65 点，要以实际下载的固件配置为准。
 
-可运行 `python tools/verify_local_czt.py --gcc "<主机 GCC 路径>" --output build/local_czt257_verification.json` 对照独立 NumPy DFT，并检查 33 点回退、其他方法及 I/Q 的一致性。下文历史仿真中的“原 33 点细搜”仍指当时的旧配置，不能作为当前默认 257 点的结果。
+可运行 `python tools/verify_local_czt.py --gcc "<主机 GCC 路径>" --output build/czt65_direct_verification.json` 对照独立 NumPy DFT，并检查基线网格兼容性、其他方法及 I/Q 的一致性。历史实验脚本仍显式使用 33 点，其已有结果不受本次默认值变化影响。
 
-2026-12-02 验证通过 216 组独立 DFT 对照、184 组其他方法逐字段/IQ 对照和 253 组 33 点回退对照。在每种方法 423 帧、混频前 SNR=20 dB 的单目标仿真中，方法 2 的 RMSE 从约 0.240 mm 降至 0.058 mm，方法 5 从约 0.240 mm 降至 0.059 mm。这些是合成模型结果，不是实板精度。方法 5 在恰好 100 mm 的 3 帧中仍因原有下界和整数截断规则得到 99 mm 并被判无效，旧 33 点版本在相同输入上也存在该行为；本次未修改有效性门限。
+本次与修改前的 257 点快照对照：直接细搜通过 216 组独立 DFT 选峰检查；方法 0、1、3、4、8、9 的 138 组结果和 I/Q 逐项一致；临时复现旧点数后，253 组结果与原快照一致。方法 2、5 各 423 帧单目标、20 dB 合成输入的 RMSE 约为 0.125/0.126 mm；各有 3 帧恰好落在 100 mm 的旧整数边界并被判无效。65 点 Bluestein 通过 SciPy 频谱对照，方法 6、7 各 705 帧仿真有效。报告见 `build/czt65_direct_verification.json` 和 `build/bluestein_65_1024_verification.json`；这些不代表实板耗时或实测精度。
+
+历史记录：2026-12-02 将直接 CZT 从 33 点提高至 257 点时，通过了 216 组独立 DFT 对照、184 组其他方法逐字段/IQ 对照和 253 组 33 点回退对照。在每种方法 423 帧、混频前 SNR=20 dB 的单目标仿真中，方法 2 的 RMSE 从约 0.240 mm 降至 0.058 mm，方法 5 从约 0.240 mm 降至 0.059 mm。这些是旧 257 点配置的合成模型结果，不是当前 65 点结果或实板精度。直接 CZT 的既有 100 mm 边界可能因整数截断得到 99 mm 并被判无效；本次仍未修改有效性门限。
+
+## 新增固定 33 点 Local CZT：方法 10、11
+
+| 编号 | `APP_CHIRP_METHOD` | 窗口 | 细搜点数 |
+| --- | --- | --- | ---: |
+| 10 | `CHIRP_METHOD_HANN_CZT_33` | Hann | 33 |
+| 11 | `CHIRP_METHOD_KAISER_CZT_33` | Kaiser β=4 | 33 |
+
+两种方法沿用同一套混频、低通、抽取及 1024 点粗 FFT，在粗峰附近 ±0.5 bin 内直接计算 33 个 CZT 频点。33 点包含两端，共 32 个间隔；完整区间的步长约为 0.9537 Hz，在 343 m/s 下对应约 0.8178 mm 的距离网格。接近测距上下限时，搜索区间会被裁窄。网格间距不等于实际精度。
+
+方法 10、11 的点数固定为 `CHIRP_CZT_FIXED33_POINTS`，不受方法 2、5 的 `CHIRP_CZT_POINTS` 配置影响。原方法 2、5 和 6、7 仍为 65 点，方法 8、9 仍为 1024 点。选择新方法时只计算一次 33 点直接细搜。默认选中的 `APP_CHIRP_METHOD` 不因新增方法而改变。
+
+```powershell
+python tools/build_firmware.py --method 10 --output build/hann_local_czt33
+python tools/build_firmware.py --method 11 --output build/kaiser_local_czt33
+```
+
+CubeIDE 中在 `STM32G474RBT3_FW/Core/Inc/mcu_acquisition_control.h` 选择相应宏后构建。I/Q 与原始 ADC 帧携带编号，两个查看器会显示 `Hann / Kaiser β=4 · FFT + 局部 CZT (33)`；更新后需重启查看器并刷新网页。12 字节仅距离帧没有算法字段，页面会显示算法信息未上报，不能据此判断正在运行哪种方法。
+
+可用 `tools/verify_local_czt33_methods.py --gcc "<主机 GCC 路径>" --baseline-core "<修改前 Core 快照>" --output build/local_czt33_methods_verification.json` 检查旧方法结果、I/Q 和 33 点直接细搜的一致性。33 点版本的整轮耗时仍需实板测量，不能仅依据点数宣称达到 10 Hz。
 
 ## 选择新增的 Bluestein CZT
 
-算法编号 6 为 Kaiser β=4 + FFT 粗搜 + Bluestein CZT，编号 7 为 Hann + FFT 粗搜 + Bluestein CZT。每种方法的粗搜和细搜使用同一组 Q15 窗系数。两者都在粗峰附近 ±0.5 bin 内计算 257 个频点，输入为 1024 对 I/Q，卷积通过两个正向 2048 点 FFT 和一个逆 FFT 实现。含两端的细搜网格共有 256 个间隔，频率步长约 0.1192 Hz，对应 343 m/s 下约 0.1022 mm 的距离网格。实际精度还取决于回波、噪声和标定。
+算法编号 6 为 Kaiser β=4 + FFT 粗搜 + Bluestein CZT，编号 7 为 Hann + FFT 粗搜 + Bluestein CZT。每种方法的粗搜和细搜使用同一组 Q15 窗系数。两者当前在粗峰附近 ±0.5 bin 内计算 65 个频点，输入为 1024 对 I/Q，卷积通过两个正向 2048 点 FFT 和一个逆 FFT 实现。含两端的细搜网格共有 64 个间隔，频率步长约 0.4768 Hz，对应 343 m/s 下约 0.4089 mm 的距离网格。实际精度还取决于回波、噪声和标定。
 
 另设算法 8（Kaiser β=4）和算法 9（Hann），使用 FFT 粗搜后的 1024 点 Bluestein 细搜。含两端的 1024 个频点形成 1023 个间隔，步长约 0.02983 Hz，在 343 m/s 下对应约 0.02558 mm。它们在峰顶附近至多五个网格点用双精度复核功率，以减小密集网格上的舍入影响。
 
 | 编号 | `APP_CHIRP_METHOD` | 窗口 | 细搜点数 |
 | --- | --- | --- | ---: |
-| 6 | `CHIRP_METHOD_KAISER_BLUESTEIN` | Kaiser β=4 | 257 |
-| 7 | `CHIRP_METHOD_HANN_BLUESTEIN` | Hann | 257 |
+| 6 | `CHIRP_METHOD_KAISER_BLUESTEIN` | Kaiser β=4 | 65 |
+| 7 | `CHIRP_METHOD_HANN_BLUESTEIN` | Hann | 65 |
 | 8 | `CHIRP_METHOD_KAISER_BLUESTEIN_1024` | Kaiser β=4 | 1024 |
 | 9 | `CHIRP_METHOD_HANN_BLUESTEIN_1024` | Hann | 1024 |
 
@@ -88,14 +112,14 @@ python tools/build_firmware.py --method 9 --output build/hann_bluestein_1024
 
 各目录分别生成 `STM32G474RBT3_FW.elf` 和同名 HEX。在 CubeIDE 中可把 `Core/Inc/mcu_acquisition_control.h` 的 `APP_CHIRP_METHOD` 设为表中的宏后构建。网页通过帧头编号显示相应名称，算法 7、9 的频谱绘图使用 Hann 窗。编号 8、9 的页面名称带有 `(1024)`。运行中的查看器需要重启 Python 服务并刷新网页，才能加载新增的方法显示。
 
-默认方法由头文件的 `APP_CHIRP_METHOD` 选择，原六方法比较入口仍填充结果槽 0–5，其中方法 2、5 使用 `CHIRP_CZT_POINTS` 配置。Bluestein 方法通过单算法入口选择 6–9，其卷积在独立的 `chirp_bluestein.c` 中使用浮点运算。历史六方法的逐字段回归使用 33 点兼容配置，当前 257 点直接细搜另有独立数值验证。
+默认方法由头文件的 `APP_CHIRP_METHOD` 选择，原六方法比较入口仍填充结果槽 0–5，其中方法 2、5 使用 `CHIRP_CZT_POINTS` 配置。Bluestein 方法通过单算法入口选择 6–9，其卷积在独立的 `chirp_bluestein.c` 中使用浮点运算。历史六方法的逐字段回归使用 33 点兼容配置，当前 65 点直接细搜另有独立数值验证。
 
 四种 Bluestein 方法共用 32 KiB RAM 工作区，调用时还使用 2 KiB 栈空间存放窗系数。静态 RAM 加预留的 8 KiB 堆和 16 KiB 栈约 123.5 KiB，距 128 KiB 上限约有 4.5 KiB。实板运行时间和测距精度需要下载后测量。
 
 主机验证可在安装 NumPy、SciPy 和主机 GCC 后运行。
 
 ```powershell
-python tools/verify_bluestein.py --baseline-ref 35e6046 --output build/bluestein_257_1024_verification.json
+python tools/verify_bluestein.py --baseline-ref 35e6046 --output build/bluestein_65_1024_verification.json
 ```
 
 2026-12-01 的早期 257 点版本验证包含 24 组复数频谱与 SciPy CZT 的对照，以及原六种方法和六方法入口的 147 组逐字段对照。另以 100–1500 mm、10 mm 步长、每位置 5 个种子进行 705 帧单目标仿真，回波峰值 40 ADC 码，混频前高斯白噪声 SNR 为 20 dB。下表三种窗共用同一批 I/Q 和 Kaiser 粗峰搜索区间，均用 257 点 Bluestein CZT。
@@ -112,7 +136,7 @@ python tools/verify_bluestein.py --baseline-ref 35e6046 --output build/bluestein
 
 曾测试的 1025 点版本通过 28 组完整复数频谱与 SciPy 的对照，覆盖首样点和末样点脉冲，并检查正负频率区间的两个端点。原六方法的 147 组结果逐项一致。相同 705 帧仿真中，算法 6 的 RMSE 为 0.05079 mm，算法 7 为 0.04516 mm，两种方法的有效帧数均为 705。实验报告见 `build/bluestein_1025_verification.json`。
 
-编号 6、7 按用户选择采用恢复的 257 点版本和原来的浮点频谱最大值选峰。恢复后通过 28 组频谱对照、147 组原六方法回归，以及算法 6、7 各 705 帧的整帧验证。报告见 `build/bluestein_257_restored_verification.json`。
+历史记录：编号 6、7 曾恢复为 257 点版本和原来的浮点频谱最大值选峰，当时通过 28 组频谱对照、147 组原六方法回归，以及算法 6、7 各 705 帧的整帧验证。报告见 `build/bluestein_257_restored_verification.json`。当前 65 点默认值取代该点数设置。
 
 独立新增算法 8、9 后，编号 0–7 与新增前的源码完成 189 组逐字段对照，所有结果及 I/Q 数据一致。新方法各通过 705 帧单目标仿真，算法 8 的 RMSE 为 0.05029 mm，算法 9 为 0.04496 mm。257 点和 1024 点频谱均与 SciPy CZT 对照，并核对了正负频率、范围端点和重复调用。报告见 `build/bluestein_257_1024_verification.json`。
 
