@@ -1,6 +1,7 @@
 #include "rx_processing.h"
 #include "rx_processing_tables.h"
 #include "kaiser_window_q15.h"
+#include "chirp_bluestein.h"
 #include <stddef.h>
 
 #define CHIRP_HALF_FFT (CHIRP_DSP_FFT_SIZE / 2u)
@@ -55,14 +56,14 @@ void rx_remove_bias(const uint16_t *input, int32_t *output,
 }
 
 /* Q15 I/Q dechirp -> 129-tap low-pass -> x16 decimation -> 1024-point Q15 FFT.
-   Static workspace is about 12.8 KB; no 16k-sample float/complex array is allocated. */
+   Shared integer workspace below uses about 16.5 KiB. The Bluestein module
+   has an additional 32 KiB of static convolution workspace. */
 static int16_t chirp_i_history[CHIRP_DSP_FIR_TAPS];
 static int16_t chirp_q_history[CHIRP_DSP_FIR_TAPS];
 static int16_t chirp_baseband_iq[2u * CHIRP_DSP_FFT_SIZE];
 static int32_t chirp_fft_interleaved[2u * CHIRP_DSP_FFT_SIZE];
 static uint64_t chirp_noise_powers[CHIRP_HALF_FFT];
 
-#define CHIRP_CZT_POINTS 33u
 #define CHIRP_METHODS_PER_WINDOW 3u
 
 static int16_t chirp_lookup_sin(uint32_t phase)
@@ -218,8 +219,8 @@ static uint32_t chirp_log_interpolated_frequency_millihz(int32_t signed_bin,
     return (uint32_t)frequency_millihz;
 }
 
-/* Zoom-CZT-equivalent evaluation on the unit circle: direct DFT samples a
-   dense 33-point frequency arc spanning the coarse peak's FFT-bin interval. */
+/* Zoom-CZT-equivalent evaluation on the unit circle: directly evaluate
+   CHIRP_CZT_POINTS frequencies across the coarse peak's FFT-bin interval. */
 static uint32_t chirp_czt_dense_frequency_millihz(int32_t signed_bin,
                                                   uint32_t fft_rate_hz,
                                                   uint32_t min_beat_millihz,
@@ -371,7 +372,14 @@ static bool chirp_dsp_process_impl(const uint16_t *samples, uint32_t count,
     const uint32_t max_beat_millihz = (uint32_t)(((uint64_t)2u * slope_hz_s * max_range_mm * 1000u) /
                                                   sound_speed_mm_s);
     const uint32_t fft_rate_hz = sample_rate_hz / CHIRP_DSP_DECIMATION;
-    const uint32_t selected_window = selected / CHIRP_METHODS_PER_WINDOW;
+    const bool dense_bluestein = selected == CHIRP_METHOD_KAISER_BLUESTEIN_1024 ||
+                                 selected == CHIRP_METHOD_HANN_BLUESTEIN_1024;
+    const bool run_bluestein = dense_bluestein || selected == CHIRP_METHOD_KAISER_BLUESTEIN ||
+                               selected == CHIRP_METHOD_HANN_BLUESTEIN;
+    const uint32_t selected_window = run_bluestein ?
+        (uint32_t)(selected == CHIRP_METHOD_KAISER_BLUESTEIN ||
+                   selected == CHIRP_METHOD_KAISER_BLUESTEIN_1024) :
+        selected / CHIRP_METHODS_PER_WINDOW;
     const uint32_t first_window = compare_all ? 0u : selected_window;
     const uint32_t past_last_window = compare_all ? 2u : selected_window + 1u;
     const bool run_log = compare_all || selected == CHIRP_METHOD_HANN_LOG ||
@@ -397,6 +405,27 @@ static bool chirp_dsp_process_impl(const uint16_t *samples, uint32_t count,
         result->method_beat_millihz[base] = bin_frequency;
         result->method_beat_millihz[base + 1u] = interpolated_frequency;
         result->method_beat_millihz[base + 2u] = dense_frequency;
+        if (run_bluestein) {
+            /* Use exactly the same Q15 coefficients for coarse and fine spectra.
+               This 2-KiB local array fits within the reserved 16-KiB stack. */
+            int16_t window_q15[CHIRP_DSP_FFT_SIZE];
+            for (uint32_t n = 0u; n < CHIRP_DSP_FFT_SIZE; ++n)
+                window_q15[n] = (int16_t)chirp_window_q15(n, kaiser);
+            /* Round the lower search bound up to keep a valid endpoint inside
+               the requested range after conversion to integer millimetres. */
+            const uint32_t minimum_czt_beat = (uint32_t)(
+                ((uint64_t)2u * slope_hz_s * min_range_mm * 1000u +
+                 sound_speed_mm_s - 1u) / sound_speed_mm_s);
+            const uint32_t points = dense_bluestein ?
+                CHIRP_BLUESTEIN_DENSE_POINTS : CHIRP_BLUESTEIN_POINTS;
+            if (!chirp_bluestein_peak_with_points_millihz(chirp_baseband_iq,
+                    window_q15, fft_rate_hz, signed_bin,
+                    minimum_czt_beat, max_beat_millihz, points,
+                    &result->method_beat_millihz[selected])) return false;
+            result->method_range_mm[selected] = (uint32_t)(
+                (uint64_t)sound_speed_mm_s * result->method_beat_millihz[selected] /
+                ((uint64_t)2u * slope_hz_s * 1000u));
+        }
         for (uint32_t method = 0u; method < CHIRP_METHODS_PER_WINDOW; ++method) {
             result->method_range_mm[base + method] = (uint32_t)(
                 ((uint64_t)sound_speed_mm_s * result->method_beat_millihz[base + method]) /

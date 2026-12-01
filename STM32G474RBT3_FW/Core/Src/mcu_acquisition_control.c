@@ -657,12 +657,9 @@ static HAL_StatusTypeDef BasicConfigureChirp(void)
         const uint32_t cycle = (i == 0u) ? 0u : i + 1u;
         const uint32_t period = chirp_tx_period_ticks(cycle, APP_CHIRP_START_HZ,
             APP_CHIRP_END_HZ, APP_CHIRP_DURATION_US, timer_clock_hz);
-        if ((period / 2u <= 2u * gap_ticks) || (period > 0xFFDFu)) return HAL_ERROR;
         tx_table[i][0] = period;
-        tx_table[i][1] = gap_ticks;
-        tx_table[i][2] = period / 2u - gap_ticks;
-        tx_table[i][3] = period / 2u + gap_ticks;
-        tx_table[i][4] = period - gap_ticks;
+        if (!chirp_tx_compare_ticks(period, gap_ticks, APP_CHIRP_PULSE_PERMILLE,
+                                    &tx_table[i][1])) return HAL_ERROR;
     }
 
     /* Two silent rows allow the final chirp period to pass through both the

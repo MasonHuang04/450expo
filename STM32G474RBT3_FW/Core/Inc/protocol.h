@@ -49,7 +49,7 @@ typedef struct {
     uint32_t sound_speed_mm_s;
     int32_t temperature_centi_c; /* Meaningful only with TEMP_COMPENSATED. */
     uint16_t payload_format;
-    uint16_t algorithm; /* CHIRP_METHOD_* ID, 0 through 5. */
+    uint16_t algorithm; /* CHIRP_METHOD_* ID, 0 through 9. */
 } RxProtocolHeaderV4;
 
 size_t protocol_encode_header_v4(uint8_t *output, size_t capacity,

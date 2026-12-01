@@ -32,6 +32,9 @@ except ImportError:
 
 from rx_protocol import FrameParser, demo_frame, temperature_status, range_precise_mm
 
+sys.path.insert(1, str(Path(__file__).resolve().parents[1]))
+from viewer_page_lease import PageLeases, require_page_id, state_query
+
 
 class Session:
     """Serialized access from the HTTP handlers and the serial polling thread."""
@@ -53,6 +56,7 @@ class Session:
         self.bytes_received = 0
         self.frames_received = 0
         self.status = '未连接。选择 COM 口后连接，点击“采集一帧”。'
+        self.page_leases = PageLeases()
 
     def disconnect(self, reason='已断开；保留最后一帧。'):
         with self.lock:
@@ -84,6 +88,7 @@ class Session:
                 link.close()
                 raise
             self.link, self.port = link, port
+            self.page_leases.port_opened()
             self.parser = FrameParser()
             self.bytes_received = self.frames_received = 0
             self.history.clear()
@@ -141,6 +146,9 @@ class Session:
 
     def tick(self):
         with self.lock:
+            if self.page_leases.release_due() and self.link:
+                self.disconnect('页面已关闭或失去连接，串口已自动释放。')
+                return
             if not self.link:
                 return
             now = time.monotonic()
@@ -183,8 +191,13 @@ class Session:
             except OSError as exc:
                 self.disconnect(f'串口断开或读取失败：{exc}')
 
-    def snapshot(self, revision=-1):
+    def close_page(self, page_id):
         with self.lock:
+            self.page_leases.close(page_id)
+
+    def snapshot(self, revision=-1, page_id=None):
+        with self.lock:
+            self.page_leases.seen(page_id)
             frame = asdict(self.frame) if self.frame and self.revision != revision else None
             if frame is not None:
                 frame['temperature_status'] = temperature_status(self.frame)
@@ -192,7 +205,7 @@ class Session:
                 if self.frame.payload_format == 1 and np is not None:
                     # Display only. The reported range remains the MCU result.
                     x = np.asarray(self.frame.samples) + 1j*np.asarray(self.frame.samples_q)
-                    use_hann = 0 <= self.frame.algorithm < 3
+                    use_hann = 0 <= self.frame.algorithm < 3 or self.frame.algorithm in (7, 9)
                     window = np.hanning(len(x)) if use_hann else np.kaiser(len(x), 4)
                     power = np.abs(np.fft.fft(x * window))**2
                     frame['spectrum_window'] = 'Hann' if use_hann else 'Kaiser β=4'
@@ -246,12 +259,14 @@ def make_handler(session):
                 ports = [] if list_ports is None else [
                     {'port': p.device, 'description': p.description} for p in list_ports.comports()]
                 self.send(200, {'ports': ports, 'serial_available': serial is not None})
-            elif self.path.startswith('/api/state?revision='):
+            elif self.path.partition('?')[0] == '/api/state':
                 try:
-                    revision = int(self.path.split('=', 1)[1])
-                except ValueError:
-                    revision = -1
-                self.send(200, session.snapshot(revision))
+                    revision, page_id = state_query(self.path.partition('?')[2],
+                                                    self.headers.get('Sec-Fetch-Site'))
+                except ValueError as exc:
+                    self.send(400, {'error': str(exc)})
+                    return
+                self.send(200, session.snapshot(revision, page_id))
             else:
                 self.send(404, {'error': 'Not found'})
 
@@ -270,6 +285,8 @@ def make_handler(session):
                     session.connect(str(data.get('port', '')))
                 elif self.path == '/api/disconnect':
                     session.disconnect()
+                elif self.path == '/api/page/close':
+                    session.close_page(require_page_id(data.get('page')))
                 elif self.path == '/api/request':
                     session.request(data.get('mode', 'rx'))
                 elif self.path == '/api/auto':

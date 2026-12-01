@@ -18,19 +18,36 @@
 #define APP_CHIRP_START_HZ 38000u
 #define APP_CHIRP_END_HZ 42000u
 #define APP_CHIRP_DURATION_US 20000u
+/* High-pulse width of EACH bridge input as a fraction of one carrier period.
+ * 80 = 8% per polarity (about 25% of the legacy fundamental voltage).
+ * 100 = 10% per polarity; going from 100 to 80 lowers it by about 20%.
+ * Keep every carrier cycle and the full 20-ms sweep; only narrow the pulses.
+ * 0 restores the original width limited only by APP_TX_GAP_NS.
+ */
+#ifndef APP_CHIRP_PULSE_PERMILLE
+#define APP_CHIRP_PULSE_PERMILLE 0u
+#endif
+#if APP_CHIRP_PULSE_PERMILLE > 500u || \
+    (APP_CHIRP_PULSE_PERMILLE != 0u && APP_CHIRP_PULSE_PERMILLE < 20u)
+#error "APP_CHIRP_PULSE_PERMILLE must be 0 (legacy) or 20..500"
+#endif
 /* Set APP_CHIRP_METHOD to one of these values, then rebuild:
  *   CHIRP_METHOD_HANN_BIN    (0)  Hann + FFT peak bin
  *   CHIRP_METHOD_HANN_LOG    (1)  Hann + FFT + three-point log-power interpolation
- *   CHIRP_METHOD_HANN_CZT    (2)  Hann + FFT + local CZT
+ *   CHIRP_METHOD_HANN_CZT    (2)  Hann + FFT + local CZT (CHIRP_CZT_POINTS, default 257)
  *   CHIRP_METHOD_KAISER_BIN  (3)  Kaiser beta=4 + FFT peak bin
  *   CHIRP_METHOD_KAISER_LOG  (4)  Kaiser beta=4 + FFT + three-point log-power interpolation
- *   CHIRP_METHOD_KAISER_CZT  (5)  Kaiser beta=4 + FFT + local CZT
+ *   CHIRP_METHOD_KAISER_CZT  (5)  Kaiser beta=4 + FFT + local CZT (CHIRP_CZT_POINTS, default 257)
+ *   CHIRP_METHOD_KAISER_BLUESTEIN (6) Kaiser beta=4 + FFT + 257-point Bluestein CZT
+ *   CHIRP_METHOD_HANN_BLUESTEIN   (7) Hann + FFT + 257-point Bluestein CZT
+ *   CHIRP_METHOD_KAISER_BLUESTEIN_1024 (8) Kaiser beta=4 + FFT + 1024-point Bluestein CZT
+ *   CHIRP_METHOD_HANN_BLUESTEIN_1024   (9) Hann + FFT + 1024-point Bluestein CZT
  */
 #ifndef APP_CHIRP_METHOD
-#define APP_CHIRP_METHOD CHIRP_METHOD_KAISER_LOG
+#define APP_CHIRP_METHOD CHIRP_METHOD_KAISER_BLUESTEIN_1024
 #endif
 #if APP_CHIRP_METHOD < 0 || APP_CHIRP_METHOD >= CHIRP_DSP_METHOD_COUNT
-#error "APP_CHIRP_METHOD must select one of the six CHIRP_METHOD_* options"
+#error "APP_CHIRP_METHOD must select a valid CHIRP_METHOD_* option"
 #endif
 #define APP_CHIRP_STEPS 800u
 #define APP_CHIRP_MAX_RANGE_MM 1500u

@@ -56,6 +56,8 @@ class Frame:
     temperature_centi_c: int = 0
     payload_format: int = 0  # 0: unsigned raw ADC; 1: signed interleaved I/Q.
     # IDs 0..5: Hann bin/log/CZT, then Kaiser beta=4 bin/log/CZT.
+    # IDs 6/7: Kaiser/Hann Bluestein CZT.
+    # IDs 8/9: Kaiser/Hann Bluestein CZT with 1024 fine-search points.
     algorithm: int = 65535
     samples_q: tuple = ()
 
