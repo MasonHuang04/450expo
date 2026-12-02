@@ -249,6 +249,7 @@ class Session:
                 "bytes_received": self.io.bytes_received, "frames_received": self.frames_received,
                 "distance_invalid": self.io.distance_invalid if distance_mode else None,
                 "frequency_hz": self.io.frequency_hz if distance_mode else None,
+                "distance_live": self.io.distance_live if distance_mode else False,
                 "bad_crc": self.io.distance_parser.bad_crc if distance_mode else parser.bad_crc,
                 "bad_headers": 0 if distance_mode else parser.bad_headers,
                 "last_header_error": "" if distance_mode else parser.last_header_error,

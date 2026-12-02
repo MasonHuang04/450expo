@@ -45,7 +45,7 @@ class SerialFixture:
         self.commands.append(data)
         if data == b"D":
             self.sequence = 0
-            self.next_frame = time.monotonic() + 0.083
+            self.next_frame = time.monotonic() + 0.1
         elif data == b"s":
             self.next_frame = None
         elif data in (b"c", b"C"):
@@ -75,6 +75,51 @@ def fixture_ports():
 
 
 class WebViewerTest(TestCase):
+    def test_quiet_uart_shows_last_result_and_recovers(self):
+        link = SerialFixture()
+        session = Session(serial_factory=lambda *_a, **_kw: link, ports=fixture_ports)
+        server = ViewerServer(("127.0.0.1", 0), make_handler(session))
+        stop = threading.Event()
+
+        def worker():
+            while not stop.wait(0.006):
+                session.tick()
+
+        threading.Thread(target=worker, daemon=True).start()
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.launch(channel="chrome", headless=True)
+                try:
+                    page = browser.new_page()
+                    page.goto(f"http://127.0.0.1:{server.server_port}/")
+                    expect(page.locator("#port")).to_have_value("COM_TEST")
+                    page.locator("#connect").click()
+                    page.locator("#continuous").click()
+                    expect(page.locator("#distance")).to_have_text("候选距离 250.25 mm")
+                    with session.lock:
+                        link.next_frame = None
+                    expect(page.locator("#distance")).to_have_text("上次距离 250.25 mm")
+                    expect(page.locator("#frameinfo")).to_contain_text("历史结果")
+                    self.assertEqual(session.io.mode, "distance")
+                    with session.lock:
+                        link.sequence = 10
+                        link.next_frame = time.monotonic()
+                    expect(page.locator("#distance")).to_have_text("候选距离 250.25 mm")
+                    with session.lock:
+                        link.next_frame = None
+                    expect(page.locator("#status")).to_contain_text("距离帧已中断")
+                    expect(page.locator("#distance")).to_have_text("上次距离 250.25 mm")
+                    self.assertEqual(link.commands[-1], b"s")
+                    self.assertEqual(session.io.history[-1].distance_mm, 250.25)
+                finally:
+                    browser.close()
+        finally:
+            stop.set()
+            server.shutdown()
+            server.server_close()
+            session.disconnect()
+
     def test_distance_display_fit_csv_and_waveforms(self):
         link = SerialFixture()
         session = Session(serial_factory=lambda *_a, **_kw: link, ports=fixture_ports)
@@ -136,6 +181,7 @@ class WebViewerTest(TestCase):
 
         page.locator("#continuous").click()
         expect(page.locator("#mode")).to_be_enabled()
+        expect(page.locator("#distance")).to_have_text("上次距离 250.25 mm")
         self.assertEqual(link.commands[-1], b"s")
         page.locator("#mode").select_option("chirp")
         expect(page.locator("#acquire")).to_be_enabled()

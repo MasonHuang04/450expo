@@ -60,6 +60,7 @@ class DistanceRecord:
 
 class SerialSession:
     KEEPALIVE_S = 0.5
+    DISTANCE_FRESH_S = 0.5  # Five missing 10-Hz frames: show the last result as history.
     DISTANCE_TIMEOUT_S = 2.5
     DEBUG_TIMEOUT_S = 8.0
     STOP_GAP_S = 0.12
@@ -100,6 +101,11 @@ class SerialSession:
             return None
         elapsed = self.frame_times[-1] - self.frame_times[0]
         return (len(self.frame_times) - 1) / elapsed if elapsed > 0 else None
+
+    @property
+    def distance_live(self):
+        return bool(self.link is not None and self.mode == "distance" and self.frame_times and
+                    self.clock() - self.frame_times[-1] <= self.DISTANCE_FRESH_S)
 
     def connect(self, port):
         if self.link is not None:

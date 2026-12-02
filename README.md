@@ -88,9 +88,31 @@ CubeIDE 中在 `STM32G474RBT3_FW/Core/Inc/mcu_acquisition_control.h` 选择相�
 
 可用 `tools/verify_local_czt33_methods.py --gcc "<主机 GCC 路径>" --baseline-core "<修改前 Core 快照>" --output build/local_czt33_methods_verification.json` 检查旧方法结果、I/Q 和 33 点直接细搜的一致性。33 点版本的整轮耗时仍需实板测量，不能仅依据点数宣称达到 10 Hz。
 
+## CZT 计算提速（2026-12-02）
+
+直接 Local CZT（方法 2、5、10、11）现在每轮细搜只生成一次 1024 点加窗 I/Q，再复用它计算各个频点。原来 33/65 点方法会分别重复加窗 33/65 次。粗 FFT 的峰值和噪声统计先保存，随后复用原有 FFT 缓冲区，不额外分配 8 KiB RAM。Q15 正弦插值中有界的乘法改为 32 位整数，舍入规则保持一致。
+
+Bluestein（方法 6–9）的 2048 点 FFT 旋转系数保存为约 8 KiB Flash 常量，省去每次 FFT 的 2047 组三角函数计算。卷积核的 FFT 按“带方向的频率步长 + 输出点数”复用；首次调用或网格参数变化时仍计算三次 FFT，命中缓存时只需两次。缓存包含数学系数，不包含上一帧回波；每次重新清零信号缓冲区并读取当前 I/Q。33/65/1024 点、窗函数、搜索范围与 1024 点方法的双精度峰顶复核保持现有设置。
+
+验证报告 `build/local_czt33_methods_verification.json` 中，原有方法和六方法比较入口的 253 组结果/IQ 与新增前一致；新增方法的 46 组输出与旧实现的 33 点配置一致，216 组独立 NumPy DFT 选峰一致。`build/czt_speed_verification.json` 检查了 28 组缓存命中/失效序列频谱和 80 组交替帧，均与不缓存的提速前实现逐项一致。`build/czt_speed_bluestein_verification.json` 包含 SciPy CZT 频谱对照以及方法 6–9 各 705 帧合成输入验证。
+
+主机耗时只用于判断实现趋势，不代表 MCU 耗时。Flash 使用约 59.7 KiB，静态 RAM 加预留堆栈约 123.6 KiB。实板验收请使用仅距离模式，检查 `app_distance_frame_us`、`app_distance_max_us` 和 `app_distance_deadline_misses`：整轮最大耗时应小于 100000 µs，超时计数为 0，并覆盖首次测量、目标变化和温度更新。上述 CZT 提速没有改动测距调度；后续发现的测温调度问题见下文。完整 I/Q 或 ADC 调试传输不用于 10 Hz 验收。
+
+## 仅距离模式温度更新修正（2026-12-02）
+
+Kaiser 33 点（方法 11）的一次固定目标实测中，I/Q 帧的拍频持续为 496.864 Hz，距离末位的变化来自温补声速；切到仅距离后，108 个连续帧均为 435.586 mm。两条路径调用同一 DSP，距离换算也等价，仅距离保留 0.001 mm、页面显示两位小数，因此这不是取整成毫米或页面不刷新。
+
+原因是仅距离的测温启动条件要求剩余时间大于 `APP_TEMPERATURE_ADC_TIMEOUT_MS + 2`，即 12 ms。实测 DSP 约 62.29 ms，采集加处理和输出已经接近 100 ms，帧间一直没有这段余量，温度采集被持续推迟。温度尚未过期时，系统反复使用同一份温度，拍频又落在相同网格上，距离便保持不变。
+
+现在仅距离帧在 RX/TX 都停止后、DSP 开始前尝试启动到期的 ADC5 扫描；ADC5 通过中断完成采样，CPU 同时计算当前距离。DSP 完成后发布温度供下一帧使用，当前帧仍使用发射前保存的温度。测温周期设置继续为 1000 ms，100 ms 距离预算及保护保持原样。未改变 CZT、I/Q、发射波形和距离帧格式。
+
+`tool_disonly/firmware/tools/check_schedule.py` 新增 62.29 ms DSP 场景：修正前测温更新断言失败，修正后通过；同时验证更新只影响下一帧、测温没有与 RX/TX 重叠，并检查模拟整轮小于 100 ms。实际更新频率和最大耗时需下载后通过 `app_temperature_samples`、`app_temperature_age_ms`、`app_distance_max_us`、`app_distance_deadline_misses` 验收。
+
+仅距离上传复查后，启动目标已统一为 100 ms（约 10 Hz），整轮 100 ms 预算仍单独检查，避免把启动间隔当作计算耗时合格的依据。12 字节距离帧发送约需 1.04 ms，传输精度为 0.001 mm；停止或超过 0.5 秒未收到新帧时，网页标注“上次距离”，详细说明和模拟串口测试见 [tool_disonly](tool_disonly/README.md)。
+
 ## 选择新增的 Bluestein CZT
 
-算法编号 6 为 Kaiser β=4 + FFT 粗搜 + Bluestein CZT，编号 7 为 Hann + FFT 粗搜 + Bluestein CZT。每种方法的粗搜和细搜使用同一组 Q15 窗系数。两者当前在粗峰附近 ±0.5 bin 内计算 65 个频点，输入为 1024 对 I/Q，卷积通过两个正向 2048 点 FFT 和一个逆 FFT 实现。含两端的细搜网格共有 64 个间隔，频率步长约 0.4768 Hz，对应 343 m/s 下约 0.4089 mm 的距离网格。实际精度还取决于回波、噪声和标定。
+算法编号 6 为 Kaiser β=4 + FFT 粗搜 + Bluestein CZT，编号 7 为 Hann + FFT 粗搜 + Bluestein CZT。每种方法的粗搜和细搜使用同一组 Q15 窗系数。两者当前在粗峰附近 ±0.5 bin 内计算 65 个频点，输入为 1024 对 I/Q，卷积在首次调用时使用两个正向 2048 点 FFT 和一个逆 FFT；卷积核缓存有效时省去核的正向 FFT。含两端的细搜网格共有 64 个间隔，频率步长约 0.4768 Hz，对应 343 m/s 下约 0.4089 mm 的距离网格。实际精度还取决于回波、噪声和标定。
 
 另设算法 8（Kaiser β=4）和算法 9（Hann），使用 FFT 粗搜后的 1024 点 Bluestein 细搜。含两端的 1024 个频点形成 1023 个间隔，步长约 0.02983 Hz，在 343 m/s 下对应约 0.02558 mm。它们在峰顶附近至多五个网格点用双精度复核功率，以减小密集网格上的舍入影响。
 

@@ -339,7 +339,7 @@ static bool frame_nominal_speed;
 static bool frame_raw_payload;
 static uint32_t tx_started_cycles, tx_deadline_cycles;
 
-#define DISTANCE_TARGET_PERIOD_MS 83u
+#define DISTANCE_TARGET_PERIOD_MS 100u
 #define DISTANCE_FRAME_BUDGET_MS 100u
 #define DISTANCE_LEASE_MS 2000u
 #define DISTANCE_UART_MARGIN_US 2000u
@@ -466,6 +466,11 @@ static void BasicSendRxFrame(void)
     header.dsp_cycles = 0u;
     if (chirp_frame) {
         ChirpDspResult result;
+        /* RX and TX have stopped. ADC5 can take a due temperature scan while
+           the CPU processes this frame, even when little inter-frame slack
+           remains. Keep this frame's already captured temperature unchanged. */
+        if (frame_distance_only)
+            (void)App_TemperatureProcess(!acquisition_active && !app_tx_active);
         CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
         DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
         const uint32_t cycle_start = DWT->CYCCNT;
@@ -488,6 +493,9 @@ static void BasicSendRxFrame(void)
             app_chirp_method_range_mm[method] = dsp_ok ? result.method_range_mm[method] : 0u;
         }
         if (frame_distance_only) {
+            /* Publish a completed scan for the NEXT frame. This call also
+               handles a failed scan without starting another conversion. */
+            (void)App_TemperatureProcess(false);
             BasicSendDistanceFrame();
             return;
         }
