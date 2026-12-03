@@ -12,7 +12,7 @@ def run(tool, options, cwd):
                    cwd=cwd, check=True)
 
 
-def build(gcc, project, output, method=None, czt_points=None):
+def build(gcc, project, output, method=None, czt_points=None, dsp_o2=True):
     name = project.name
     tool_dir = gcc.parent
     suffix = ".exe" if sys.platform == "win32" else ""
@@ -51,6 +51,10 @@ def build(gcc, project, output, method=None, czt_points=None):
         obj = output / "obj" / relative_source.with_suffix(".o")
         obj.parent.mkdir(parents=True, exist_ok=True)
         flags = c_flags if source.suffix == ".c" else ["-g3", "-x", "assembler-with-cpp"]
+        if dsp_o2 and relative_source.as_posix() in {
+            "Core/Src/rx_processing.c", "Core/Src/chirp_bluestein.c",
+        }:
+            flags = [*c_flags, "-O2"]
         print(f"Compiling {relative_source.as_posix()}", flush=True)
         run(gcc, [*cpu, *flags, "-c", relative_source, "-o", obj], project)
         objects.append(obj)
@@ -76,6 +80,8 @@ def main():
                         help="override APP_CHIRP_METHOD for this build (0..13)")
     parser.add_argument("--czt-points", type=int,
                         help="override direct local CZT points for methods 2/5 (2..1025; 33 restores the old grid)")
+    parser.add_argument("--dsp-o2", action="store_true", default=True,
+                        help="compile rx_processing.c and chirp_bluestein.c with -O2 (default)")
     parser.add_argument("--output", type=Path,
                         help="build directory (default: repository build/)")
     args = parser.parse_args()
@@ -87,7 +93,8 @@ def main():
     repo = Path(__file__).resolve().parents[1]
     try:
         output = args.output.resolve() if args.output else repo / "build"
-        build(Path(gcc).absolute(), repo / "STM32G474RBT3_FW", output, args.method, args.czt_points)
+        build(Path(gcc).absolute(), repo / "STM32G474RBT3_FW", output,
+              args.method, args.czt_points, args.dsp_o2)
     except subprocess.CalledProcessError as exc:
         sys.exit(exc.returncode)
 

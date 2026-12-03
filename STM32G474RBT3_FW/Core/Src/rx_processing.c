@@ -56,10 +56,14 @@ void rx_remove_bias(const uint16_t *input, int32_t *output,
 }
 
 /* Q15 I/Q dechirp -> 129-tap low-pass -> x16 decimation -> 1024-point Q15 FFT.
-   Shared integer workspace below uses about 16.5 KiB. The Bluestein module
-   has an additional 32 KiB of static convolution workspace. */
-static int16_t chirp_i_history[CHIRP_DSP_FIR_TAPS];
-static int16_t chirp_q_history[CHIRP_DSP_FIR_TAPS];
+   Mirror the FIR history to keep the oldest-to-newest samples contiguous
+   across the ring's wrap. The Bluestein workspace is separate. */
+#define CHIRP_FIR_CENTER (CHIRP_DSP_FIR_TAPS / 2u)
+_Static_assert(CHIRP_DSP_FIR_TAPS ==
+    2u * (sizeof(chirp_lpf_half_q15) / sizeof(chirp_lpf_half_q15[0])) - 1u,
+    "FIR tap count must match the symmetric table");
+static int16_t chirp_i_history[2u * CHIRP_DSP_FIR_TAPS];
+static int16_t chirp_q_history[2u * CHIRP_DSP_FIR_TAPS];
 static int16_t chirp_baseband_iq[2u * CHIRP_DSP_FFT_SIZE];
 static int32_t chirp_fft_interleaved[2u * CHIRP_DSP_FFT_SIZE];
 static uint64_t chirp_noise_powers[CHIRP_HALF_FFT];
@@ -283,6 +287,26 @@ static void chirp_sort_power(uint64_t *values, uint32_t count)
     }
 }
 
+static void chirp_filter_decimated_sample(uint32_t oldest, int16_t output[2])
+{
+    const int16_t *in_i = &chirp_i_history[oldest];
+    const int16_t *in_q = &chirp_q_history[oldest];
+    const int32_t center = chirp_lpf_half_q15[CHIRP_FIR_CENTER];
+    int64_t acc_i = center * (int32_t)in_i[CHIRP_FIR_CENTER];
+    int64_t acc_q = center * (int32_t)in_q[CHIRP_FIR_CENTER];
+
+    for (uint32_t tap = 0u; tap < CHIRP_FIR_CENTER; ++tap) {
+        const uint32_t other = CHIRP_DSP_FIR_TAPS - 1u - tap;
+        const int32_t pair_i = (int32_t)in_i[tap] + in_i[other];
+        const int32_t pair_q = (int32_t)in_q[tap] + in_q[other];
+        const int64_t coefficient = chirp_lpf_half_q15[tap];
+        acc_i += coefficient * pair_i;
+        acc_q += coefficient * pair_q;
+    }
+    output[0] = (int16_t)((acc_i + (1ll << 14u)) >> 15u);
+    output[1] = (int16_t)((acc_q + (1ll << 14u)) >> 15u);
+}
+
 static bool chirp_dsp_process_impl(const uint16_t *samples, uint32_t count,
                        uint32_t sample_rate_hz, uint32_t tx_start_sample,
                        uint32_t chirp_start_hz, uint32_t chirp_end_hz,
@@ -329,7 +353,7 @@ static bool chirp_dsp_process_impl(const uint16_t *samples, uint32_t count,
     uint32_t history = 0u, output_index = 0u;
     /* Captures have gaps; the FIR must not inherit the tail of the previous
        frame. This also makes window comparisons independent of call order. */
-    for (uint32_t i = 0u; i < CHIRP_DSP_FIR_TAPS; ++i) {
+    for (uint32_t i = 0u; i < 2u * CHIRP_DSP_FIR_TAPS; ++i) {
         chirp_i_history[i] = 0;
         chirp_q_history[i] = 0;
     }
@@ -349,21 +373,13 @@ static bool chirp_dsp_process_impl(const uint16_t *samples, uint32_t count,
         }
         chirp_i_history[history] = mix_i;
         chirp_q_history[history] = mix_q;
+        chirp_i_history[history + CHIRP_DSP_FIR_TAPS] = mix_i;
+        chirp_q_history[history + CHIRP_DSP_FIR_TAPS] = mix_q;
         if (++history == CHIRP_DSP_FIR_TAPS) history = 0u;
 
         if ((n % CHIRP_DSP_DECIMATION) == (CHIRP_DSP_DECIMATION - 1u)) {
-            int64_t acc_i = 0, acc_q = 0;
-            uint32_t tap_index = history;
-            for (uint32_t tap = 0u; tap < CHIRP_DSP_FIR_TAPS; ++tap) {
-                acc_i += (int32_t)chirp_lpf_q15[tap] * chirp_i_history[tap_index];
-                acc_q += (int32_t)chirp_lpf_q15[tap] * chirp_q_history[tap_index];
-                if (++tap_index == CHIRP_DSP_FIR_TAPS) tap_index = 0u;
-            }
             if (output_index >= CHIRP_DSP_FFT_SIZE) return false;
-            const int32_t filtered_i = (int32_t)((acc_i + (1ll << 14u)) >> 15u);
-            const int32_t filtered_q = (int32_t)((acc_q + (1ll << 14u)) >> 15u);
-            chirp_baseband_iq[2u * output_index] = (int16_t)filtered_i;
-            chirp_baseband_iq[2u * output_index + 1u] = (int16_t)filtered_q;
+            chirp_filter_decimated_sample(history, &chirp_baseband_iq[2u * output_index]);
             ++output_index;
         }
     }

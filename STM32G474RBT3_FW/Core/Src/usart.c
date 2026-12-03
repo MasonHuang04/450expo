@@ -151,6 +151,9 @@ void HAL_UART_MspInit(UART_HandleTypeDef* uartHandle)
     HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
   /* USER CODE BEGIN UART4_MspInit 1 */
+    /* RX sampling and acoustic DMA take priority over short distance packets. */
+    HAL_NVIC_SetPriority(UART4_IRQn, 2u, 0u);
+    HAL_NVIC_EnableIRQ(UART4_IRQn);
 
   /* USER CODE END UART4_MspInit 1 */
   }
@@ -204,6 +207,7 @@ void HAL_UART_MspDeInit(UART_HandleTypeDef* uartHandle)
   if(uartHandle->Instance==UART4)
   {
   /* USER CODE BEGIN UART4_MspDeInit 0 */
+    HAL_NVIC_DisableIRQ(UART4_IRQn);
 
   /* USER CODE END UART4_MspDeInit 0 */
     /* Peripheral clock disable */

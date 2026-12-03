@@ -14,9 +14,13 @@ MOCK_HAL = r"""
 #include <stdio.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <string.h>
 #include "protocol.h"
 #include "rx_processing.h"
 #include "temperature_compensation.h"
+
+static uint32_t simulated_method = CHIRP_METHOD_KAISER_LOG;
+#define APP_CHIRP_METHOD simulated_method
 
 typedef enum { HAL_OK, HAL_ERROR, HAL_BUSY, HAL_TIMEOUT } HAL_StatusTypeDef;
 typedef struct { unsigned ISR; } USART_TypeDef;
@@ -52,7 +56,7 @@ static bool rx_frame_done, rx_dma_error, acquisition_active;
 static uint16_t rx_buffer[RX_SAMPLES];
 static bool valid_distance = true;
 static uint32_t dsp_us = 47800u;
-static uint32_t uart_us = 1042u;
+static uint32_t chirp_setup_us = 2300u;
 static HAL_StatusTypeDef uart_result = HAL_OK;
 static HAL_StatusTypeDef timing_result = HAL_OK;
 static bool queue_stop_during_dsp;
@@ -61,7 +65,14 @@ static uint32_t temperature_done_at, temperature_reads;
 static uint32_t temperature_speed_mm_s = 350280u;
 static unsigned frames, stops, starts;
 static uint32_t packet_range[100], packet_tx_start[100], packet_round_us[100], packet_timing_end[100];
-static uint32_t last_distance_end_us;
+static uint32_t packet_sequence[100], packet_queue_time[100], packet_result_end[100];
+static uint32_t uart_complete_at, last_stop_us;
+static const uint8_t *uart_packet;
+static uint8_t uart_snapshot[RX_DISTANCE_TIMING_SIZE];
+static uint16_t uart_packet_size;
+static bool uart_stalled;
+
+void HAL_UART_TxCpltCallback(UART_HandleTypeDef *uart);
 
 static uint32_t HAL_GetTick(void)
 {
@@ -92,10 +103,34 @@ static void queue_input(uint8_t value)
 """
 
 STUBS_AND_TEST = r"""
+static void finish_uart(void)
+{
+    const uint8_t *packet = uart_packet;
+    assert(memcmp(packet, uart_snapshot, uart_packet_size) == 0);
+    uart_packet = NULL;
+    if (packet[1] == 'R') {
+        packet_result_end[frames - 1u] = now_us;
+    } else if (u32_from_le(packet + 6) == 0u) {
+        assert(!distance_streaming && app_state == APP_STATE_IDLE);
+        last_stop_us = now_us;
+        ++stops;
+    } else {
+        packet_round_us[frames - 1u] = u32_from_le(packet + 6);
+        packet_timing_end[frames - 1u] = now_us;
+    }
+    HAL_UART_TxCpltCallback(&huart4);
+}
+
 static void advance(uint32_t microseconds)
 {
-    now_us += microseconds;
-    DWT->CYCCNT += microseconds * 170u;
+    const uint32_t end = now_us + microseconds;
+    if (uart_packet && !uart_stalled && uart_complete_at <= end) {
+        DWT->CYCCNT += (uart_complete_at - now_us) * 170u;
+        now_us = uart_complete_at;
+        finish_uart();
+    }
+    DWT->CYCCNT += (end - now_us) * 170u;
+    now_us = end;
     if (acquisition_active && now_us - rx_start_us >= 32768u) {
         acquisition_active = false;
         rx_frame_done = true;
@@ -106,41 +141,67 @@ static void advance(uint32_t microseconds)
     }
 }
 
-static HAL_StatusTypeDef HAL_UART_Transmit(UART_HandleTypeDef *uart,
-                                          const uint8_t *data, size_t length, unsigned timeout)
+static HAL_StatusTypeDef HAL_UART_Transmit_IT(UART_HandleTypeDef *uart,
+                                             const uint8_t *data, uint16_t length)
 {
-    assert(uart == &huart4 && timeout == 3u);
-    assert(!acquisition_active && !app_tx_active);
-    assert(u32_from_le(data + 2) == app_frame_count);
+    assert(uart == &huart4 && uart_packet == NULL);
+    assert(length == RX_DISTANCE_PACKET_SIZE || length == RX_DISTANCE_TIMING_SIZE);
     assert(protocol_crc16(data, length - 2u) ==
            (uint16_t)(data[length - 2u] | data[length - 1u] << 8));
     assert(data[0] == 'D');
+    HAL_StatusTypeDef result;
     if (data[1] == 'R') {
         assert(length == RX_DISTANCE_PACKET_SIZE);
+        assert(!acquisition_active && !app_tx_active);
+        assert(u32_from_le(data + 2) == app_frame_count);
         assert(frames < sizeof packet_range / sizeof packet_range[0]);
+        packet_sequence[frames] = u32_from_le(data + 2);
         packet_range[frames] = u32_from_le(data + 6);
-        packet_tx_start[frames++] = tx_start_us;
-        advance(uart_us);
-        last_distance_end_us = now_us;
-        return uart_result;
-    }
-    assert(data[1] == 'T' && length == RX_DISTANCE_TIMING_SIZE);
-    assert((unsigned)(data[10] | data[11] << 8) == APP_CHIRP_METHOD);
-    const uint32_t round_us = u32_from_le(data + 6);
-    advance(1216u);
-    if (round_us == 0u) {
-        assert(!distance_streaming && app_state == APP_STATE_IDLE);
-        ++stops;
+        packet_tx_start[frames] = tx_start_us;
+        packet_queue_time[frames++] = now_us;
+        result = uart_result;
     } else {
-        assert(frames != 0u && round_us == last_distance_end_us - tx_start_us);
-        packet_round_us[frames - 1u] = round_us;
-        packet_timing_end[frames - 1u] = now_us;
+        assert(data[1] == 'T' && length == RX_DISTANCE_TIMING_SIZE);
+        assert((unsigned)(data[10] | data[11] << 8) == APP_CHIRP_METHOD);
+        const uint32_t round_us = u32_from_le(data + 6);
+        if (round_us != 0u) {
+            assert(frames != 0u && packet_result_end[frames - 1u] != 0u);
+            assert(u32_from_le(data + 2) == packet_sequence[frames - 1u]);
+            assert(round_us == packet_result_end[frames - 1u] - packet_tx_start[frames - 1u]);
+        }
+        result = timing_result;
     }
-    return timing_result;
+    if (result != HAL_OK && result != HAL_TIMEOUT) return result;
+    uart_packet = data;
+    uart_packet_size = length;
+    memcpy(uart_snapshot, data, length);
+    uart_complete_at = now_us + (length == RX_DISTANCE_PACKET_SIZE ? 1042u : 1216u);
+    uart_stalled = result == HAL_TIMEOUT;
+    return HAL_OK;
+}
+
+static HAL_StatusTypeDef HAL_UART_AbortTransmit(UART_HandleTypeDef *uart)
+{
+    assert(uart == &huart4 && uart_packet != NULL);
+    uart_packet = NULL;
+    uart_stalled = false;
+    return HAL_OK;
+}
+
+static HAL_StatusTypeDef HAL_UART_Transmit(UART_HandleTypeDef *uart,
+                                          const uint8_t *data, size_t length, unsigned timeout)
+{
+    (void)uart;
+    (void)data;
+    (void)length;
+    (void)timeout;
+    assert(false); /* Distance mode must never use blocking UART. */
+    return HAL_ERROR;
 }
 
 static bool FakeDSP(ChirpDspResult *result)
 {
+    assert(!acquisition_active && !app_tx_active);
     *result = (ChirpDspResult){ .beat_millihz = 354295u, .range_mm = 310u,
                               .valid = valid_distance };
     advance(dsp_us);
@@ -186,7 +247,7 @@ static TemperatureSnapshot App_TemperatureSnapshot(uint32_t now)
 
 static HAL_StatusTypeDef BasicConfigureChirp(void)
 {
-    advance(2300u);
+    advance(chirp_setup_us);
     return HAL_OK;
 }
 
@@ -252,8 +313,9 @@ static void command(uint8_t value)
 static void check_back_to_back(unsigned first)
 {
     for (unsigned i = first + 1u; i < frames; ++i) {
-        /* Only the next foreground poll (100 us) and setup (2300 us) intervene. */
-        assert(packet_tx_start[i] - packet_timing_end[i - 1u] == 2400u);
+        /* Start setup on the next poll while the previous result is still sending. */
+        assert(packet_tx_start[i] - packet_queue_time[i - 1u] == chirp_setup_us + 100u);
+        assert(packet_tx_start[i] < packet_timing_end[i - 1u]);
     }
 }
 
@@ -270,12 +332,14 @@ int main(void)
     uint32_t new_range_um = (uint32_t)(((uint64_t)temperature_speed_mm_s * 354295u + 200000u) / 400000u);
     assert(new_range_um != packet_range[0] && packet_range[1] == new_range_um);
     assert(app_distance_frame_us == 79342u && app_distance_max_us == 79342u);
-    assert(app_uart_frame_bytes == RX_DISTANCE_PACKET_SIZE + RX_DISTANCE_TIMING_SIZE);
     check_back_to_back(0u);
     const uint32_t fast_interval = packet_tx_start[1] - packet_tx_start[0];
     assert(fast_interval < 100000u);
     command('s');
-    assert(!distance_streaming && !app_tx_active && stops == 1u);
+    assert(!distance_streaming && !app_tx_active && !acquisition_active);
+    run_for(6000u);
+    assert(stops == 1u && !app_uart_busy);
+    assert(app_uart_frame_bytes == RX_DISTANCE_PACKET_SIZE + RX_DISTANCE_TIMING_SIZE);
 
     /* The 100-ms boundary has no effect on the result or the next start. */
     dsp_us = 150000u;
@@ -284,14 +348,15 @@ int main(void)
     run_for(620000u);
     assert(frames >= slow + 3u && distance_streaming);
     check_back_to_back(slow);
+    const uint32_t slow_interval = packet_tx_start[slow + 1u] - packet_tx_start[slow];
+    command('s');
+    run_for(6000u);
+    assert(stops == 2u && !app_uart_busy);
     for (unsigned i = slow; i < frames; ++i) {
         assert(packet_range[i] == new_range_um);
         assert(packet_round_us[i] == 183842u);
     }
     assert(app_distance_max_us == 183842u);
-    const uint32_t slow_interval = packet_tx_start[slow + 1u] - packet_tx_start[slow];
-    command('s');
-    assert(stops == 2u);
 
     /* Invalid ranges still report the time spent in the round. A queued STOP
        behind a keepalive during DSP is consumed before a second TX can start. */
@@ -303,6 +368,7 @@ int main(void)
     assert(frames == invalid + 1u && starts == starts_before_stop + 1u);
     assert(packet_range[invalid] == RX_DISTANCE_INVALID && packet_round_us[invalid] == 183842u);
     assert(!distance_streaming && stops == 3u);
+    assert(last_stop_us > packet_timing_end[invalid]);
 
     /* A UART failure still ends the stream, including failure of the timing record. */
     valid_distance = true;
@@ -314,10 +380,18 @@ int main(void)
         command('D');
         run_for(250000u);
         assert(frames == failed + 1u && !distance_streaming);
+        assert(!app_tx_active && !acquisition_active && !app_uart_busy);
         assert(app_uart_send_errors == errors_before + 1u && app_uart_last_status == HAL_TIMEOUT);
         if (packet == 0u) assert(packet_round_us[failed] == 0u);
     }
-    uart_result = timing_result = HAL_OK;
+    uart_result = HAL_ERROR;
+    timing_result = HAL_OK;
+    const unsigned errors_before = app_uart_send_errors;
+    command('D');
+    run_for(250000u);
+    assert(!distance_streaming && !app_uart_busy && !acquisition_active && !app_tx_active);
+    assert(app_uart_send_errors == errors_before + 1u && app_uart_last_status == HAL_ERROR);
+    uart_result = HAL_OK;
 
     command('D');
     run_for(1000000u);
@@ -326,9 +400,26 @@ int main(void)
     assert(distance_streaming);
     run_for(1100000u);
     assert(!distance_streaming && !app_tx_active && !acquisition_active && stops == 3u);
+    /* A quicker setup starts the next TX before even the previous DR has
+       finished. Each method still reports the correct timing and ID. */
+    chirp_setup_us = 300u;
+    for (simulated_method = 0u; simulated_method < CHIRP_DSP_METHOD_COUNT; ++simulated_method) {
+        const unsigned first = frames;
+        command('D');
+        run_for(168000u);
+        assert(frames == first + 2u);
+        check_back_to_back(first);
+        assert(packet_tx_start[first + 1u] < packet_result_end[first]);
+        assert(packet_round_us[first] == 79342u && packet_round_us[first + 1u] == 79342u);
+        command('s');
+        run_for(6000u);
+        assert(!distance_streaming && !app_uart_busy && !acquisition_active && !app_tx_active);
+    }
+    assert(stops == 3u + CHIRP_DSP_METHOD_COUNT);
     printf("PASS simulated TX spacing: fast %.3f ms, slow %.3f ms\n",
            fast_interval / 1000.0, slow_interval / 1000.0);
-    puts("PASS TX-to-distance timing, same sequence and algorithm, invalid ranges, temperature, STOP and UART failures");
+    puts("PASS overlap, sequence and TX-to-result timing for all methods");
+    puts("PASS invalid ranges, temperature, STOP ordering, keepalive and UART failures");
 }
 """
 
@@ -350,10 +441,13 @@ def main():
     state = source[source.index("static volatile uint32_t tx_dma_error;"):source.index("static void BasicPollSerialCommand(void)")]
     send = source[source.index("static void BasicPollSerialCommand(void)"):source.index("void App_EmergencyOutputsOff(void)")]
     fail = source[source.index("static void BasicFail("):source.index("static HAL_StatusTypeDef BasicConfigureTx(")]
-    foreground = source[source.index("    BasicPollSerialCommand();", source.index("void App_BasicProcess(void)")):]
-    program = "\n".join([*defines, "#define APP_CHIRP_METHOD 4u", enums, MOCK_HAL, public,
+    process = source.index("void App_BasicProcess(void)")
+    service = source[source.index("    const bool distance_was_streaming", process):
+                     source.index("    if (app_command == APP_CMD_STOP) app_uart_test_mode", process)]
+    foreground = source[source.index("    BasicPollSerialCommand();", process):]
+    program = "\n".join([*defines, enums, MOCK_HAL, public,
                          state, STUBS_AND_TEST, send, fail,
-                         "void App_BasicProcess(void) {\n" + foreground, CHECKS])
+                         "void App_BasicProcess(void) {\n" + service + foreground, CHECKS])
     with TemporaryDirectory(prefix="distance_schedule_") as temporary:
         file = Path(temporary) / "check.c"
         exe = file.with_suffix(".exe")

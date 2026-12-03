@@ -330,6 +330,7 @@ static uint32_t uart_pin_test_tick;
 static uint32_t tx_table[APP_CHIRP_STEPS + 2u][5];
 static uint32_t tx_table_words;
 static uint32_t tx_table_start;
+static bool tx_table_contains_chirp;
 static volatile uint32_t tx_dma_error;
 static volatile uint32_t tx_dma_finished_tick;
 static uint32_t basic_start_tick;
@@ -340,10 +341,24 @@ static bool frame_raw_payload;
 static uint32_t tx_started_cycles, tx_deadline_cycles;
 
 #define DISTANCE_LEASE_MS 2000u
+#define DISTANCE_UART_TIMEOUT_MS 3u
 
 volatile uint32_t app_distance_frame_us, app_distance_max_us;
 static uint32_t distance_keepalive_tick;
 static bool distance_streaming, frame_distance_only;
+
+typedef enum {
+    DISTANCE_TX_IDLE,
+    DISTANCE_TX_RESULT,
+    DISTANCE_TX_TIMING
+} DistanceTxState;
+
+static DistanceTxState distance_tx_state;
+static uint8_t distance_tx_packet[RX_DISTANCE_TIMING_SIZE];
+static uint32_t distance_tx_sequence, distance_chirp_start_cycles, distance_uart_start_tick;
+static volatile uint32_t distance_uart_end_cycles;
+static volatile bool distance_uart_complete;
+static bool distance_stop_ack_pending;
 
 static void BasicPollSerialCommand(void)
 {
@@ -370,7 +385,7 @@ static void BasicPollSerialCommand(void)
             continue;
         }
         if (command == (uint8_t)'D' && app_state != APP_STATE_BUSY &&
-            app_command == APP_CMD_NONE) {
+            app_command == APP_CMD_NONE && app_uart_busy == 0u) {
             distance_streaming = true;
             distance_keepalive_tick = HAL_GetTick();
             app_distance_frame_us = app_distance_max_us = 0u;
@@ -391,17 +406,79 @@ static void BasicPollSerialCommand(void)
     }
 }
 
-static HAL_StatusTypeDef BasicSendDistanceTiming(uint32_t round_us)
+void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
 {
-    uint8_t packet[RX_DISTANCE_TIMING_SIZE];
-    protocol_encode_distance_timing(packet, app_frame_count, round_us, APP_CHIRP_METHOD);
-    return HAL_UART_Transmit(&huart4, packet, sizeof(packet), 3u);
+    if (huart == &huart4) {
+        /* TC fires after the last stop bit. Use this timestamp even if the
+           foreground is busy setting up the next acoustic frame. */
+        distance_uart_end_cycles = DWT->CYCCNT;
+        distance_uart_complete = true;
+    }
+}
+
+static void BasicFinishDistanceTx(HAL_StatusTypeDef status)
+{
+    distance_tx_state = DISTANCE_TX_IDLE;
+    app_uart_busy = 0u;
+    app_uart_last_status = (uint32_t)status;
+    if (status != HAL_OK) {
+        ++app_uart_send_errors;
+        distance_streaming = false;
+    }
+}
+
+static void BasicBeginDistanceTx(DistanceTxState state, uint16_t bytes)
+{
+    distance_uart_complete = false;
+    distance_uart_start_tick = HAL_GetTick();
+    distance_tx_state = state;
+    app_uart_busy = 1u;
+    const HAL_StatusTypeDef status = HAL_UART_Transmit_IT(&huart4, distance_tx_packet, bytes);
+    if (status != HAL_OK) BasicFinishDistanceTx(status);
+}
+
+static void BasicServiceDistanceTx(void)
+{
+    if (distance_tx_state != DISTANCE_TX_IDLE) {
+        if (distance_uart_complete) {
+            if (distance_tx_state == DISTANCE_TX_RESULT) {
+                const uint32_t round_us = (distance_uart_end_cycles - distance_chirp_start_cycles) /
+                                          (SystemCoreClock / 1000000u);
+                ++app_uart_frames_sent;
+                app_distance_frame_us = round_us;
+                if (app_distance_max_us < round_us) app_distance_max_us = round_us;
+                protocol_encode_distance_timing(distance_tx_packet, distance_tx_sequence,
+                                                round_us, APP_CHIRP_METHOD);
+                app_uart_frame_bytes += RX_DISTANCE_TIMING_SIZE;
+                BasicBeginDistanceTx(DISTANCE_TX_TIMING, RX_DISTANCE_TIMING_SIZE);
+            } else {
+                BasicFinishDistanceTx(HAL_OK);
+            }
+        } else if ((uint32_t)(HAL_GetTick() - distance_uart_start_tick) >= DISTANCE_UART_TIMEOUT_MS) {
+            (void)HAL_UART_AbortTransmit(&huart4);
+            BasicFinishDistanceTx(HAL_TIMEOUT);
+        }
+    }
+    /* Finish a result already on the wire before acknowledging STOP. */
+    if (distance_stop_ack_pending && distance_tx_state == DISTANCE_TX_IDLE) {
+        distance_stop_ack_pending = false;
+        if (app_uart_enabled != 0u) {
+            protocol_encode_distance_timing(distance_tx_packet, app_frame_count, 0u, APP_CHIRP_METHOD);
+            BasicBeginDistanceTx(DISTANCE_TX_TIMING, RX_DISTANCE_TIMING_SIZE);
+        }
+    }
 }
 
 static void BasicSendDistanceFrame(void)
 {
     if (app_uart_enabled == 0u) {
         distance_streaming = false;
+        return;
+    }
+    if (distance_tx_state != DISTANCE_TX_IDLE) {
+        /* UART owns the packet buffer until it completes or is aborted. */
+        (void)HAL_UART_AbortTransmit(&huart4);
+        BasicFinishDistanceTx(HAL_BUSY);
         return;
     }
     uint32_t range_um = RX_DISTANCE_INVALID;
@@ -412,26 +489,12 @@ static void BasicSendDistanceFrame(void)
                                    app_chirp_beat_millihz * APP_CHIRP_DURATION_US;
         range_um = (uint32_t)((numerator + denominator / 2u) / denominator);
     }
-    uint8_t packet[RX_DISTANCE_PACKET_SIZE];
-    protocol_encode_distance(packet, app_frame_count, range_um);
-    app_uart_frame_bytes = sizeof(packet);
-    app_uart_busy = 1u;
-    HAL_StatusTypeDef status = HAL_UART_Transmit(&huart4, packet, sizeof(packet), 3u);
-    const uint32_t end_cycles = DWT->CYCCNT;
-    if (status == HAL_OK) {
-        ++app_uart_frames_sent;
-        /* HAL_UART_Transmit waits for TC, so the DR result is already on the wire. */
-        app_distance_frame_us = (end_cycles - tx_started_cycles) / (SystemCoreClock / 1000000u);
-        if (app_distance_max_us < app_distance_frame_us) app_distance_max_us = app_distance_frame_us;
-        status = BasicSendDistanceTiming(app_distance_frame_us);
-        app_uart_frame_bytes += RX_DISTANCE_TIMING_SIZE;
-    }
-    app_uart_busy = 0u;
-    app_uart_last_status = (uint32_t)status;
-    if (status != HAL_OK) {
-        ++app_uart_send_errors;
-        distance_streaming = false;
-    }
+    /* The next frame can change both globals before UART finishes sending. */
+    distance_tx_sequence = app_frame_count;
+    distance_chirp_start_cycles = tx_started_cycles;
+    protocol_encode_distance(distance_tx_packet, distance_tx_sequence, range_um);
+    app_uart_frame_bytes = RX_DISTANCE_PACKET_SIZE;
+    BasicBeginDistanceTx(DISTANCE_TX_RESULT, RX_DISTANCE_PACKET_SIZE);
 }
 
 static void BasicSendRxFrame(void)
@@ -636,6 +699,8 @@ static HAL_StatusTypeDef BasicConfigureTx(uint32_t frequency, uint32_t cycles)
     timer.DeadTimeInsertion = HRTIM_TIMDEADTIMEINSERTION_DISABLED;
     if (HAL_HRTIM_WaveformTimerConfig(&hhrtim1, HRTIM_TIMERINDEX_TIMER_B, &timer) != HAL_OK) return HAL_ERROR;
 
+    /* Fixed-tone TX overwrites the shared DMA table. */
+    tx_table_contains_chirp = false;
     for (uint32_t i = 0u; i < cycles; ++i) {
         tx_table[i][0] = period;
         tx_table[i][1] = gap;
@@ -710,9 +775,33 @@ static HAL_StatusTypeDef BasicConfigureChirp(void)
 
     BasicStopTx();
     hhrtim1.State = HAL_HRTIM_STATE_READY;
+    /* The chirp and its HRTIM clock are fixed for this build. Reuse the
+       DMA data across frames, while programming Timer B for every start. */
+    if (!tx_table_contains_chirp) {
+        for (uint32_t i = 0u; i < APP_CHIRP_STEPS - 1u; ++i) {
+            const uint32_t cycle = (i == 0u) ? 0u : i + 1u;
+            const uint32_t period = chirp_tx_period_ticks(cycle, APP_CHIRP_START_HZ,
+                APP_CHIRP_END_HZ, APP_CHIRP_DURATION_US, timer_clock_hz);
+            tx_table[i][0] = period;
+            if (!chirp_tx_compare_ticks(period, gap_ticks, APP_CHIRP_PULSE_PERMILLE,
+                                        &tx_table[i][1])) return HAL_ERROR;
+        }
+
+        /* Two silent rows allow the final chirp period to pass through both the
+           DMA transfer and preload pipeline before the foreground stops Timer B. */
+        const uint32_t last_period = tx_table[APP_CHIRP_STEPS - 2u][0];
+        for (uint32_t i = APP_CHIRP_STEPS - 1u; i < APP_CHIRP_STEPS + 1u; ++i) {
+            tx_table[i][0] = last_period;
+            tx_table[i][1] = 0xFFFFu;
+            tx_table[i][2] = 0xFFFFu;
+            tx_table[i][3] = 0xFFFFu;
+            tx_table[i][4] = 0xFFFFu;
+        }
+        tx_table_contains_chirp = true;
+    }
+
     /* Start the very first carrier period at the first table period. */
-    base.Period = chirp_tx_period_ticks(0u, APP_CHIRP_START_HZ, APP_CHIRP_END_HZ,
-                                       APP_CHIRP_DURATION_US, timer_clock_hz);
+    base.Period = tx_table[0][0];
     base.PrescalerRatio = HRTIM_PRESCALERRATIO_MUL8;
     base.Mode = HRTIM_MODE_CONTINUOUS;
     if (HAL_HRTIM_TimeBaseConfig(&hhrtim1, HRTIM_TIMERINDEX_TIMER_B, &base) != HAL_OK)
@@ -728,26 +817,6 @@ static HAL_StatusTypeDef BasicConfigureChirp(void)
     timer.DeadTimeInsertion = HRTIM_TIMDEADTIMEINSERTION_DISABLED;
     if (HAL_HRTIM_WaveformTimerConfig(&hhrtim1, HRTIM_TIMERINDEX_TIMER_B, &timer) != HAL_OK)
         return HAL_ERROR;
-
-    for (uint32_t i = 0u; i < APP_CHIRP_STEPS - 1u; ++i) {
-        const uint32_t cycle = (i == 0u) ? 0u : i + 1u;
-        const uint32_t period = chirp_tx_period_ticks(cycle, APP_CHIRP_START_HZ,
-            APP_CHIRP_END_HZ, APP_CHIRP_DURATION_US, timer_clock_hz);
-        tx_table[i][0] = period;
-        if (!chirp_tx_compare_ticks(period, gap_ticks, APP_CHIRP_PULSE_PERMILLE,
-                                    &tx_table[i][1])) return HAL_ERROR;
-    }
-
-    /* Two silent rows allow the final chirp period to pass through both the
-       DMA transfer and preload pipeline before the foreground stops Timer B. */
-    const uint32_t last_period = tx_table[APP_CHIRP_STEPS - 2u][0];
-    for (uint32_t i = APP_CHIRP_STEPS - 1u; i < APP_CHIRP_STEPS + 1u; ++i) {
-        tx_table[i][0] = last_period;
-        tx_table[i][1] = 0xFFFFu;
-        tx_table[i][2] = 0xFFFFu;
-        tx_table[i][3] = 0xFFFFu;
-        tx_table[i][4] = 0xFFFFu;
-    }
 
     const uint32_t initial[4] = {tx_table[0][1], tx_table[0][2],
                                  tx_table[0][3], tx_table[0][4]};
@@ -815,6 +884,9 @@ static HAL_StatusTypeDef BasicStartTx(void)
     status = HAL_HRTIM_WaveformOutputStart(&hhrtim1, HRTIM_OUTPUT_TB1 | HRTIM_OUTPUT_TB2);
     if (status != HAL_OK) return status;
     app_tx_active = 1u;
+    /* Keep UART interrupts out of the RX marker-to-Timer B start interval. */
+    const bool uart_sending = app_uart_busy != 0u;
+    if (uart_sending) HAL_NVIC_DisableIRQ(UART4_IRQn);
     if ((basic_mode == APP_CMD_CHIRP_RX) || (basic_mode == APP_CMD_TX_RX)) {
         /* RX is armed before Timer B, so sample 0 is the software reference
            for the chirp. Exact TX/RX latency remains a hardware calibration. */
@@ -826,7 +898,9 @@ static HAL_StatusTypeDef BasicStartTx(void)
                    app_tx_frequency_hz);
     tx_deadline_cycles = (SystemCoreClock / 1000000u) * (duration_us + 1000u);
     tx_started_cycles = DWT->CYCCNT;
-    return HAL_HRTIM_WaveformCountStart(&hhrtim1, HRTIM_TIMERID_TIMER_B);
+    status = HAL_HRTIM_WaveformCountStart(&hhrtim1, HRTIM_TIMERID_TIMER_B);
+    if (uart_sending) HAL_NVIC_EnableIRQ(UART4_IRQn);
+    return status;
 }
 
 void HAL_HRTIM_BurstDMATransferCallback(HRTIM_HandleTypeDef *hrtim, uint32_t timer_index)
@@ -903,6 +977,10 @@ void App_BasicInit(void)
 
 void App_BasicProcess(void)
 {
+    const bool distance_was_streaming = distance_streaming;
+    BasicServiceDistanceTx();
+    /* A serial failure can occur while the next acoustic round is active. */
+    if (distance_was_streaming && !distance_streaming) app_command = APP_CMD_STOP;
     if (app_command == APP_CMD_STOP) app_uart_test_mode = 0u;
     /* Pin locator: change only PC10. Disconnect external signal wires first.
        Changing mode or sending STOP restores the existing UART4 AF5 config. */
@@ -917,7 +995,7 @@ void App_BasicProcess(void)
         uart_pin_test_active = false;
     }
     if ((app_uart_test_mode == 2u) && (app_state != APP_STATE_BUSY) &&
-        !acquisition_active && !app_tx_active) {
+        !acquisition_active && !app_tx_active && !app_uart_busy) {
         if (!uart_pin_test_active) {
             GPIO_InitTypeDef gpio = {0};
             HAL_GPIO_WritePin(GPIOC, GPIO_PIN_10, GPIO_PIN_RESET);
@@ -949,7 +1027,8 @@ void App_BasicProcess(void)
        five high bits including start/stop in 8N1: roughly half-supply DC
        average during sustained transmission. This is not an ADC packet. */
     if ((app_uart_test_mode == 1u) && (app_state != APP_STATE_BUSY) &&
-        !acquisition_active && !app_tx_active && (app_command != APP_CMD_STOP)) {
+        !acquisition_active && !app_tx_active && !app_uart_busy &&
+        (app_command != APP_CMD_STOP)) {
         uint8_t pattern[128];
         for (uint32_t i = 0u; i < sizeof(pattern); ++i) pattern[i] = 0x55u;
         app_command = APP_CMD_NONE;
@@ -978,9 +1057,8 @@ void App_BasicProcess(void)
         app_rx_valid = 0u;
         app_state = APP_STATE_IDLE;
         if (confirm_stop) {
-            const HAL_StatusTypeDef status = BasicSendDistanceTiming(0u);
-            app_uart_last_status = (uint32_t)status;
-            if (status != HAL_OK) ++app_uart_send_errors;
+            distance_stop_ack_pending = true;
+            BasicServiceDistanceTx();
         }
         return;
     }
@@ -990,6 +1068,8 @@ void App_BasicProcess(void)
         !acquisition_active && !app_tx_active && !app_uart_busy;
     if (App_TemperatureProcess(temperature_may_start)) return;
     if (app_state != APP_STATE_BUSY) {
+        /* Only distance acquisition can start during a pending UART result. */
+        if ((command != APP_CMD_NONE) && (app_uart_busy != 0u)) return;
         frame_distance_only = command == APP_CMD_NONE;
         if (frame_distance_only) {
             if (!distance_streaming) return;

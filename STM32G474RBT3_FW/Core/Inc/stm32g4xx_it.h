@@ -62,6 +62,7 @@ void ADC1_2_IRQHandler(void);
 void TIM6_DAC_IRQHandler(void);
 void ADC5_IRQHandler(void);
 /* USER CODE BEGIN EFP */
+void UART4_IRQHandler(void);
 
 /* USER CODE END EFP */
 
