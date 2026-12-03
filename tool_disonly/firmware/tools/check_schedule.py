@@ -63,7 +63,7 @@ static bool queue_stop_during_dsp;
 static bool temperature_due, temperature_busy;
 static uint32_t temperature_done_at, temperature_reads;
 static uint32_t temperature_speed_mm_s = 350280u;
-static unsigned frames, stops, starts;
+static unsigned frames, stops, starts, led_events;
 static uint32_t packet_range[100], packet_tx_start[100], packet_round_us[100], packet_timing_end[100];
 static uint32_t packet_sequence[100], packet_queue_time[100], packet_result_end[100];
 static uint32_t uart_complete_at, last_stop_us;
@@ -219,6 +219,14 @@ const int16_t *chirp_dsp_baseband_iq(void)
 {
     return NULL;
 }
+
+static void App_DataLedNotify(void)
+{
+    assert(!acquisition_active && !app_tx_active);
+    ++led_events;
+}
+
+static void App_DataLedProcess(void) { }
 
 static bool App_TemperatureProcess(bool may_start)
 {
@@ -416,6 +424,7 @@ int main(void)
         assert(!distance_streaming && !app_uart_busy && !acquisition_active && !app_tx_active);
     }
     assert(stops == 3u + CHIRP_DSP_METHOD_COUNT);
+    assert(led_events == frames);
     printf("PASS simulated TX spacing: fast %.3f ms, slow %.3f ms\n",
            fast_interval / 1000.0, slow_interval / 1000.0);
     puts("PASS overlap, sequence and TX-to-result timing for all methods");

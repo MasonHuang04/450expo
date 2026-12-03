@@ -7,6 +7,7 @@
 #include "mcu_acquisition_control.h"
 #include "adc.h"
 #include "dma.h"
+#include "gpio.h"
 #include "hrtim.h"
 #include "opamp.h"
 #include "tim.h"
@@ -559,6 +560,9 @@ static void BasicSendRxFrame(void)
             app_chirp_method_beat_millihz[method] = dsp_ok ? result.method_beat_millihz[method] : 0u;
             app_chirp_method_range_mm[method] = dsp_ok ? result.method_range_mm[method] : 0u;
         }
+        /* One activity indication per captured chirp, including invalid
+           range results. The boot RX frame and software test are separate. */
+        if (basic_mode == APP_CMD_CHIRP_RX) App_DataLedNotify();
         if (frame_distance_only) {
             /* Publish a completed scan for the NEXT frame. This call also
                handles a failed scan without starting another conversion. */
@@ -609,6 +613,7 @@ static void BasicSendRxFrame(void)
            Acoustic TX/RX is idle and this frame's temperature is already frozen. */
         const uint32_t payload_start_tick = HAL_GetTick();
         while (status == HAL_OK && payload_bytes > 0u) {
+            App_DataLedProcess();
             const uint32_t elapsed = HAL_GetTick() - payload_start_tick;
             if (elapsed >= 5000u) { status = HAL_TIMEOUT; break; }
             if (App_TemperatureProcess(true)) continue;

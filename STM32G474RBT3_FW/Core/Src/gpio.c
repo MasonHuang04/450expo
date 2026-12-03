@@ -22,6 +22,19 @@
 #include "gpio.h"
 
 /* USER CODE BEGIN 0 */
+#include <stdbool.h>
+
+#define DATA_LED_PORT GPIOC
+#define DATA_LED_PIN GPIO_PIN_8
+#define DATA_LED_TIMEOUT_MS 2000u
+
+static bool data_led_active;
+static uint32_t data_led_last_tick;
+
+static bool DataLedExpired(uint32_t now)
+{
+  return (uint32_t)(now - data_led_last_tick) >= DATA_LED_TIMEOUT_MS;
+}
 
 /* USER CODE END 0 */
 
@@ -52,5 +65,37 @@ void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 2 */
+void App_DataLedInit(void)
+{
+  GPIO_InitTypeDef gpio = {0};
+  gpio.Pin = DATA_LED_PIN;
+  gpio.Mode = GPIO_MODE_OUTPUT_PP;
+  gpio.Pull = GPIO_NOPULL;
+  gpio.Speed = GPIO_SPEED_FREQ_LOW;
+  /* LED1 is active high. Set the output latch before enabling the pin. */
+  HAL_GPIO_WritePin(DATA_LED_PORT, DATA_LED_PIN, GPIO_PIN_RESET);
+  HAL_GPIO_Init(DATA_LED_PORT, &gpio);
+  data_led_active = false;
+}
+
+void App_DataLedNotify(void)
+{
+  const uint32_t now = HAL_GetTick();
+  if (!data_led_active || DataLedExpired(now)) {
+    HAL_GPIO_WritePin(DATA_LED_PORT, DATA_LED_PIN, GPIO_PIN_SET);
+  } else {
+    HAL_GPIO_TogglePin(DATA_LED_PORT, DATA_LED_PIN);
+  }
+  data_led_last_tick = now;
+  data_led_active = true;
+}
+
+void App_DataLedProcess(void)
+{
+  if (data_led_active && DataLedExpired(HAL_GetTick())) {
+    HAL_GPIO_WritePin(DATA_LED_PORT, DATA_LED_PIN, GPIO_PIN_RESET);
+    data_led_active = false;
+  }
+}
 
 /* USER CODE END 2 */

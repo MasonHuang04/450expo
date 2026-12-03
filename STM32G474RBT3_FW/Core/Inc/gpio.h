@@ -39,7 +39,9 @@ extern "C" {
 void MX_GPIO_Init(void);
 
 /* USER CODE BEGIN Prototypes */
-
+void App_DataLedInit(void);
+void App_DataLedNotify(void);
+void App_DataLedProcess(void);
 /* USER CODE END Prototypes */
 
 #ifdef __cplusplus

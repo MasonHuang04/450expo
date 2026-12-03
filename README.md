@@ -22,7 +22,7 @@ STM32G474RBT3 发射 38–42 kHz 的线性扫频，采集超声回波并在 MCU 
 1. 克隆仓库并打开 STM32CubeIDE。用 **File → Import… → General → Existing Projects into Workspace**，在 **Select root directory** 选择仓库中的 `STM32G474RBT3_FW/`。
 2. 勾选 `STM32G474RBT3_FW` 工程后点击 **Finish**。项目配置和 HAL/CMSIS 源码已随仓库提供，直接构建现有工程即可。
 3. 右键工程，选 **Build Configurations → Set Active → Debug**，再点 **Build Project**。生成 `STM32G474RBT3_FW/Debug/STM32G474RBT3_FW.elf`。选择 **Release** 时，产物位于 `Release/`。
-4. 工程以 STM32G474RBTx、Cortex-M4 硬浮点和 `-Os` 构建。使用随仓库提供的 `STM32G474RBTX_FLASH.ld`，应用位于从 `0x08000000` 开始的首个 64 KiB Flash 区间。[STM32CubeIDE 工程文档](https://dev.st.com/stm32cube-docs/stm32cubeide/2.3.0/en/docs/markup/QuickStart_Guide/QuickStart_Workspace.html)
+4. 工程目标为 STM32G474RBTx，使用 Cortex-M4 硬浮点。CubeIDE 的 Debug、Release 和命令行构建对 `rx_processing.c`、`chirp_bluestein.c` 使用 `-O2`，其余 C 文件使用 `-Os`。使用随仓库提供的 `STM32G474RBTX_FLASH.ld`，应用位于从 `0x08000000` 开始的首个 64 KiB Flash 区间。[STM32CubeIDE 工程文档](https://dev.st.com/stm32cube-docs/stm32cubeide/2.3.0/en/docs/markup/QuickStart_Guide/QuickStart_Workspace.html)
 
 ## 在终端手动编译固件
 
@@ -41,6 +41,20 @@ python tools/build_firmware.py --gcc "<工具链 bin 目录>/arm-none-eabi-gcc.e
 ```
 
 脚本从 C/汇编源码编译并链接，在 `build/` 生成 `STM32G474RBT3_FW.elf`、`STM32G474RBT3_FW.hex` 和链接映射文件 `STM32G474RBT3_FW.map`。编译阶段只需要电脑上的工具链。
+
+## PC8 测距指示灯
+
+LED1 接在 PC8，高电平点亮。上电时熄灭，完成第一帧 Chirp 测距后点亮，之后每完成一帧翻转一次。连续 2 秒没有新帧就熄灭，再完成一帧后重新点亮。仅距离、Chirp I/Q 和 Chirp 原始 ADC 模式都使用这套规则。计时由主循环处理。 [PC8 和超时逻辑](STM32G474RBT3_FW/Core/Src/gpio.c)
+
+按上文的 CubeIDE 流程构建主工程，产物位于 `STM32G474RBT3_FW/Debug/STM32G474RBT3_FW.elf`，随后可用 [DAPLink](#通过-daplink-烧录) 下载。
+
+也可以在仓库根目录用以下命令将产物放在独立目录。工具链未加入 `PATH` 时，按上文加 `--gcc`。
+
+```powershell
+python tools/build_firmware.py --output build/rx_activity_led
+```
+
+生成文件为 `build/rx_activity_led/STM32G474RBT3_FW.hex` 和同目录的 `STM32G474RBT3_FW.elf`。
 
 ## Local CZT：蝶形 FFT 粗搜与直接 DFT 细搜
 

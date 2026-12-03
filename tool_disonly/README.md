@@ -4,11 +4,13 @@
 
 ## 在 CubeIDE 构建和烧录
 
-1. 在 CubeIDE 的原工程 `STM32G474RBT3_FW` 中修改 [mcu_acquisition_control.h](../STM32G474RBT3_FW/Core/Inc/mcu_acquisition_control.h#L47) 的 `APP_CHIRP_METHOD`。方法 8 对应 `CHIRP_METHOD_KAISER_BLUESTEIN_1024`。
+1. 在 CubeIDE 打开根目录的 `STM32G474RBT3_FW` 主工程，选择 **Debug** 构建配置。需要切换算法时，修改 [mcu_acquisition_control.h](../STM32G474RBT3_FW/Core/Inc/mcu_acquisition_control.h#L50) 中的 `APP_CHIRP_METHOD`。
 2. 保存后右键原工程，点 **Build Project**。生成的 `STM32G474RBT3_FW/Debug/STM32G474RBT3_FW.elf` 支持网页的五种模式。
 3. 用 `STM32G474_DAPLink_DistanceOnly` 烧录。直接启动 Debug 时，CubeIDE 会按需构建原工程。
 
 固件统一使用仓库根目录的 `STM32G474RBT3_FW`。`tool_disonly/firmware/STM32G474RBT3_FW` 保留为历史源码；其旧位置的 `tools/build_firmware.py` 现已转调根目录构建工具，支持方法 0–13，默认输出到根目录 `build/`。两个 DAPLink 配置都使用主工程的 `Debug/STM32G474RBT3_FW.elf`，并在启动下载前按需编译。
+
+主工程固件包含 PC8 的测距指示灯。终端编译命令、HEX/ELF 路径和亮灭规则见 [PC8 测距指示灯](../README.md#pc8-测距指示灯)。
 
 ## 网页测距和波形调试
 
