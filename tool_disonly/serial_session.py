@@ -2,7 +2,7 @@
 
 import csv
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 import struct
 import time
@@ -14,6 +14,8 @@ from rx_protocol import FrameParser, crc16
 
 DISTANCE_PACKET = struct.Struct("<2sIIH")
 DISTANCE_MAGIC = b"DR"
+DISTANCE_TIMING_PACKET = struct.Struct("<2sIIHH")
+DISTANCE_TIMING_MAGIC = b"DT"
 INVALID_DISTANCE = 0xFFFFFFFF
 DEADLINE_MISS = 0xFFFFFFFE
 DEBUG_COMMANDS = {
@@ -22,6 +24,13 @@ DEBUG_COMMANDS = {
     "Chirp · 1024 对 I/Q": b"c",
     "Chirp · 16384 原始 ADC 点": b"C",
 }
+
+
+@dataclass(frozen=True)
+class DistanceTiming:
+    sequence: int
+    round_us: int
+    algorithm: int
 
 
 class DistanceParser:
@@ -33,20 +42,23 @@ class DistanceParser:
         self.pending.extend(chunk)
         frames = []
         while True:
-            start = self.pending.find(DISTANCE_MAGIC)
-            if start < 0:
+            starts = [start for magic in (DISTANCE_MAGIC, DISTANCE_TIMING_MAGIC)
+                      if (start := self.pending.find(magic)) >= 0]
+            if not starts:
                 self.pending[:] = self.pending[-1:] if self.pending.endswith(b"D") else b""
                 break
-            del self.pending[:start]
-            if len(self.pending) < DISTANCE_PACKET.size:
+            del self.pending[:min(starts)]
+            is_timing = self.pending.startswith(DISTANCE_TIMING_MAGIC)
+            packet = DISTANCE_TIMING_PACKET if is_timing else DISTANCE_PACKET
+            if len(self.pending) < packet.size:
                 break
-            _, sequence, range_um, checksum = DISTANCE_PACKET.unpack_from(self.pending)
-            if crc16(self.pending[:10]) != checksum:
+            fields = packet.unpack_from(self.pending)
+            if crc16(self.pending[:packet.size - 2]) != fields[-1]:
                 self.bad_crc += 1
                 del self.pending[0]
                 continue
-            frames.append((sequence, range_um))
-            del self.pending[:DISTANCE_PACKET.size]
+            frames.append(DistanceTiming(*fields[1:-1]) if is_timing else fields[1:-1])
+            del self.pending[:packet.size]
         return frames
 
 
@@ -56,10 +68,17 @@ class DistanceRecord:
     sequence: int
     distance_mm: float | None
     status: str
+    round_us: int | None = None
+    algorithm: int = 65535
+
+    @property
+    def round_hz(self):
+        return 1_000_000 / self.round_us if self.round_us else None
 
 
 class SerialSession:
     KEEPALIVE_S = 0.5
+    DISTANCE_FRESH_S = 0.5
     DISTANCE_TIMEOUT_S = 2.5
     DEBUG_TIMEOUT_S = 8.0
     STOP_GAP_S = 0.12
@@ -79,6 +98,8 @@ class SerialSession:
         self.distance_seq = None
         self.distance_total = 0
         self.distance_invalid = 0
+        self.distance_timings = 0
+        self.distance_best_round_us = None
         self.debug_frame = None
         self.debug_bytes = 0
         self.bytes_received = 0
@@ -100,6 +121,13 @@ class SerialSession:
             return None
         elapsed = self.frame_times[-1] - self.frame_times[0]
         return (len(self.frame_times) - 1) / elapsed if elapsed > 0 else None
+
+    @property
+    def distance_live(self):
+        last_round_us = self.history[-1].round_us if self.history else None
+        fresh_for = max(self.DISTANCE_FRESH_S, 2 * (last_round_us or 0) / 1_000_000)
+        return bool(self.link is not None and self.mode == "distance" and self.frame_times and
+                    self.clock() - self.frame_times[-1] <= fresh_for)
 
     def connect(self, port):
         if self.link is not None:
@@ -144,6 +172,8 @@ class SerialSession:
         self.frame_times.clear()
         self.distance_mm = self.distance_seq = None
         self.distance_total = self.distance_invalid = 0
+        self.distance_timings = 0
+        self.distance_best_round_us = None
         try:
             self.link.reset_input_buffer()
             self._write(b"D")
@@ -185,7 +215,30 @@ class SerialSession:
         self.status = f"正在采集 {name}。"
 
     def _receive_distance(self, data, now):
-        for sequence, range_um in self.distance_parser.feed(data):
+        for message in self.distance_parser.feed(data):
+            if isinstance(message, DistanceTiming):
+                if message.round_us == 0:
+                    if self.mode == "stopping" and self._stop_sent:
+                        self.mode = "idle"
+                        self.status = self._stop_message
+                        return
+                    continue
+                if not self.history or self.history[-1].sequence != message.sequence:
+                    continue
+                record = self.history[-1]
+                if record.round_us is not None:
+                    continue
+                self.history[-1] = replace(record, round_us=message.round_us, algorithm=message.algorithm)
+                if self.distance_timings == 0 and self.mode == "stopping" and self._stop_sent:
+                    self._stop_at = self._last_write + self.DISTANCE_TIMEOUT_S
+                self.distance_timings += 1
+                if record.distance_mm is not None:
+                    best = self.distance_best_round_us
+                    if best is None or message.round_us < best:
+                        self.distance_best_round_us = message.round_us
+                continue
+
+            sequence, range_um = message
             if sequence == self.distance_seq:
                 continue
             self.distance_seq = sequence
@@ -198,11 +251,14 @@ class SerialSession:
                 kind = "invalid"
             else:
                 kind = "valid"
-            self.distance_mm = range_um / 1000 if kind == "valid" else None
-            self.history.append(DistanceRecord(now - self._origin, sequence, self.distance_mm, kind))
+            distance_mm = range_um / 1000 if kind == "valid" else None
+            self.history.append(DistanceRecord(now - self._origin, sequence, distance_mm, kind))
             self.distance_invalid += kind != "valid"
+            if self.mode != "distance":
+                continue
+            self.distance_mm = distance_mm
             if kind == "deadline":
-                self.stop_distance("固件触发 100 ms 预算保护，测距已停止。")
+                self.stop_distance("旧版固件触发 100 ms 预算保护，测距已停止。")
                 return
             self.status = "连续测距中。" if kind == "valid" else "本帧无有效距离。"
 
@@ -223,7 +279,7 @@ class SerialSession:
             if available:
                 data = self.link.read(min(available, 65536))
                 self.bytes_received += len(data)
-                if self.mode == "distance":
+                if self.mode in ("distance", "stopping"):
                     self._receive_distance(data, now)
                 elif self.mode == "debug":
                     self._receive_debug(data)
@@ -239,7 +295,12 @@ class SerialSession:
                 if not self._stop_sent:
                     self._write(b"s")
                     self._stop_sent = True
-                    self._stop_at = self._last_write + self.STOP_GAP_S
+                    # Measured rounds can exceed the legacy stop guard. Wait
+                    # for the board's confirmation before offering another mode.
+                    wait = self.DISTANCE_TIMEOUT_S if self.distance_timings or not self.history else self.STOP_GAP_S
+                    self._stop_at = self._last_write + wait
+                elif self.distance_timings:
+                    self.disconnect("未收到板卡停止确认，串口已释放。")
                 else:
                     self.mode = "idle"
                     self.status = self._stop_message
@@ -252,7 +313,8 @@ class SerialSession:
     def save_distances(self, path):
         with Path(path).open("w", encoding="utf-8-sig", newline="") as file:
             writer = csv.writer(file)
-            writer.writerow(("elapsed_s", "sequence", "distance_mm", "status"))
+            writer.writerow(("elapsed_s", "sequence", "distance_mm", "status", "algorithm", "round_us", "round_hz"))
             for record in self.history:
                 distance = "" if record.distance_mm is None else f"{record.distance_mm:.3f}"
-                writer.writerow((f"{record.elapsed_s:.6f}", record.sequence, distance, record.status))
+                writer.writerow((f"{record.elapsed_s:.6f}", record.sequence, distance, record.status,
+                                 record.algorithm, record.round_us, record.round_hz))

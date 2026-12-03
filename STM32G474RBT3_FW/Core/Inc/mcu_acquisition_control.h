@@ -44,9 +44,11 @@
  *   CHIRP_METHOD_HANN_BLUESTEIN_1024   (9) Hann + FFT + 1024-point Bluestein CZT
  *   CHIRP_METHOD_HANN_CZT_33          (10) Hann + FFT + 33-point local CZT
  *   CHIRP_METHOD_KAISER_CZT_33        (11) Kaiser beta=4 + FFT + 33-point local CZT
+ *   CHIRP_METHOD_KAISER_BLUESTEIN_33  (12) Kaiser beta=4 + FFT + 33-point Bluestein CZT
+ *   CHIRP_METHOD_HANN_BLUESTEIN_33    (13) Hann + FFT + 33-point Bluestein CZT
  */
 #ifndef APP_CHIRP_METHOD
-#define APP_CHIRP_METHOD CHIRP_METHOD_KAISER_CZT_33
+#define APP_CHIRP_METHOD  CHIRP_METHOD_KAISER_LOG
 #endif
 #if APP_CHIRP_METHOD < 0 || APP_CHIRP_METHOD >= CHIRP_DSP_METHOD_COUNT
 #error "APP_CHIRP_METHOD must select a valid CHIRP_METHOD_* option"
@@ -98,9 +100,8 @@ extern volatile uint32_t app_uart_enabled, app_uart_busy, app_uart_last_status;
 extern volatile uint32_t app_uart_chirp_raw, app_uart_frame_bytes;
 extern volatile uint32_t app_uart_frames_sent, app_uart_send_errors;
 extern volatile uint32_t app_uart_rx_requests, app_uart_rx_errors;
-/* Per-stream timing includes acoustic acquisition, DSP and UART. */
+/* TX timer start to completion of the distance result on UART. */
 extern volatile uint32_t app_distance_frame_us, app_distance_max_us;
-extern volatile uint32_t app_distance_deadline_misses;
 /* Diagnostic: 0 normal; 1 raw 0x55 UART; 2 PC10 GPIO level changes every 1 s.
    Disconnect USB-UART signal wires for mode 2; returning to 0/1 restores AF5. */
 extern volatile uint32_t app_uart_test_mode, app_uart_test_bytes, app_uart_test_status;

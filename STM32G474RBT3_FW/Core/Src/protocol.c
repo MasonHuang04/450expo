@@ -49,6 +49,17 @@ void protocol_encode_distance(uint8_t output[RX_DISTANCE_PACKET_SIZE],
     put_u16_le(output + 10, protocol_crc16(output, 10u));
 }
 
+void protocol_encode_distance_timing(uint8_t output[RX_DISTANCE_TIMING_SIZE],
+                                     uint32_t sequence, uint32_t round_us,
+                                     uint16_t algorithm)
+{
+    put_u16_le(output, RX_DISTANCE_TIMING_MAGIC);
+    put_u32_le(output + 2, sequence);
+    put_u32_le(output + 6, round_us);
+    put_u16_le(output + 10, algorithm);
+    put_u16_le(output + 12, protocol_crc16(output, 12u));
+}
+
 size_t protocol_encode_header(uint8_t *output, size_t capacity,
                               const RxProtocolHeader *header)
 {

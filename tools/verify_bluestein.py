@@ -1,4 +1,4 @@
-"""Host verification of Bluestein CZT and the firmware method-6..9 entry points.
+"""Host verification of Bluestein CZT and firmware methods 6–9, 12 and 13.
 
 Run with NumPy and SciPy installed. --baseline-ref compares methods 0..5 at the
 original 33-point direct-CZT setting with that Git revision. The live pipeline
@@ -27,6 +27,9 @@ M = int(re.search(r"^#define CHIRP_BLUESTEIN_POINTS (\d+)u",
                   (CORE / "Inc/chirp_bluestein.h").read_text(encoding="utf-8"),
                   re.M).group(1))
 DENSE_M = int(re.search(r"^#define CHIRP_BLUESTEIN_DENSE_POINTS (\d+)u",
+                        (CORE / "Inc/chirp_bluestein.h").read_text(encoding="utf-8"),
+                        re.M).group(1))
+SHORT_M = int(re.search(r"^#define CHIRP_BLUESTEIN_33_POINTS (\d+)u",
                         (CORE / "Inc/chirp_bluestein.h").read_text(encoding="utf-8"),
                         re.M).group(1))
 
@@ -67,6 +70,10 @@ API int process(const uint16_t *adc, uint32_t method, uint32_t speed,
 #ifdef CHIRP_METHOD_HANN_CZT_33
     out[27]=result.method_beat_millihz[10]; out[28]=result.method_range_mm[10];
     out[29]=result.method_beat_millihz[11]; out[30]=result.method_range_mm[11];
+#endif
+#ifdef CHIRP_METHOD_KAISER_BLUESTEIN_33
+    out[31]=result.method_beat_millihz[12]; out[32]=result.method_range_mm[12];
+    out[33]=result.method_beat_millihz[13]; out[34]=result.method_range_mm[13];
 #endif
     return ok;
 }
@@ -187,7 +194,7 @@ def build_bridge(folder, gcc, baseline_ref=None, czt_points=None, bluestein_poin
 
 
 def process(library, adc, method, speed=343000):
-    out, iq = np.zeros(31, np.uint32), np.empty(2048, np.int16)
+    out, iq = np.zeros(35, np.uint32), np.empty(2048, np.int16)
     ok = library.process(adc, method, speed, out, iq)
     return ok, out, iq
 
@@ -284,11 +291,17 @@ def verify_pipeline(library, kaiser, trials):
     library.coefficients(hann, 0)
     windows = {"rectangular": np.full(N, 32767, np.int16),
                "hann": hann, "kaiser4": kaiser}
+    refined_methods = {
+        8: (DENSE_M, "method8_kaiser_1024"),
+        9: (DENSE_M, "method9_hann_1024"),
+        12: (SHORT_M, "method12_kaiser_33"),
+        13: (SHORT_M, "method13_hann_33"),
+    }
     errors = {name: [] for name in (*windows, "old_kaiser_log", direct_label,
                                   "method7_hann_coarse_and_bluestein",
-                                  "method8_kaiser_1024", "method9_hann_1024")}
+                                  *(label for _, label in refined_methods.values()))}
     valid = hann_valid = 0
-    dense_valid = {8: 0, 9: 0}
+    refined_valid = dict.fromkeys(refined_methods, 0)
     for distance in np.arange(100, 1501, 10):
         for trial in range(trials):
             adc = echo(distance, 343000, seed=int(distance)*1000+trial)
@@ -328,29 +341,31 @@ def verify_pipeline(library, kaiser, trials):
             assert frequency[0] == hann_result[1]
             for method, window, coarse, slot, bin_index, old_result in (
                     (8, kaiser, 3, 23, signed_bin, new),
-                    (9, hann, 0, 25, hann_signed_bin, hann_result)):
-                ok, dense, dense_iq = process(library, adc, method)
-                assert ok and np.array_equal(iq, dense_iq)
-                assert dense[1] == dense[slot] and dense[2] == dense[slot+1]
-                assert dense[7+coarse] == old[7+coarse] and dense[3] == old_result[3]
+                    (9, hann, 0, 25, hann_signed_bin, hann_result),
+                    (12, kaiser, 3, 31, signed_bin, new),
+                    (13, hann, 0, 33, hann_signed_bin, hann_result)):
+                points, label = refined_methods[method]
+                ok, refined, refined_iq = process(library, adc, method)
+                assert ok and np.array_equal(iq, refined_iq)
+                assert refined[1] == refined[slot] and refined[2] == refined[slot+1]
+                assert refined[7+coarse] == old[7+coarse] and refined[3] == old_result[3]
                 repeat_ok, repeat, _ = process(library, adc, method)
-                assert repeat_ok and np.array_equal(dense, repeat)
+                assert repeat_ok and np.array_equal(refined, repeat)
                 frequency = np.zeros(1, np.uint32)
-                assert library.peak_points(iq, window, bin_index, 116619, 1749271, DENSE_M, frequency)
-                assert frequency[0] == dense[1]
-                dense_valid[method] += int(dense[6])
-                name = "method8_kaiser_1024" if method == 8 else "method9_hann_1024"
-                errors[name].append(343000 * int(dense[1]) / 400000000 - distance)
+                assert library.peak_points(iq, window, bin_index, 116619, 1749271, points, frequency)
+                assert frequency[0] == refined[1], (method, distance, frequency[0], refined[1])
+                refined_valid[method] += int(refined[6])
+                errors[label].append(343000 * int(refined[1]) / 400000000 - distance)
             errors["old_kaiser_log"].append(343000 * int(old[11]) / 400000000 - distance)
             errors[direct_label].append(343000 * int(old[12]) / 400000000 - distance)
     for distance in (100, 101, 500, 1499, 1500):
         for speed in (307060, 382810):
-            for method in (6, 7, 8, 9):
+            for method in (6, 7, *refined_methods):
                 ok, result, _ = process(library, echo(distance, speed, phase=1.2), method, speed)
                 assert ok and 100 <= result[2] <= 1500 and result[6]
     clipped = echo(500,343000)
     clipped[0] = 4095
-    for method in (6, 7, 8, 9):
+    for method in (6, 7, *refined_methods):
         assert not process(library,clipped,method)[1][6]
         assert not process(library,np.zeros(16384,np.uint16),method)[0]
     for sign in (-1, 1):
@@ -358,12 +373,12 @@ def verify_pipeline(library, kaiser, trials):
             iq = interleaved(1000 * np.exp(sign*2j*np.pi*frequency_hz*np.arange(N)/FS))
             frequency = np.zeros(1, np.uint32)
             signed_bin = sign * round(frequency_hz*N/FS)
-            for points in (M, DENSE_M):
+            for points in (SHORT_M, M, DENSE_M):
                 assert library.peak_points(iq, hann, signed_bin, 116619, 1749271, points, frequency)
                 assert abs(frequency[0]/1000-frequency_hz) < FS/N/(points-1)/2 + .001
     return {"frames": len(errors["kaiser4"]), "method6_valid": valid,
             "method7_valid": hann_valid,
-            "method8_valid": dense_valid[8], "method9_valid": dense_valid[9],
+            **{f"method{method}_valid": count for method, count in refined_valid.items()},
             "snr_db_before_mixing": 20, "trials_per_distance": trials,
             "window_comparison": {name: {"rmse_mm": float(np.sqrt(np.mean(np.square(e)))),
                                          "max_abs_error_mm": float(np.max(np.abs(e)))}
@@ -385,6 +400,8 @@ def main():
     kaiser = np.array([int(v) for v in coefficients.split(",") if v.strip()], np.int16)
     report = {"czt_points": M, "czt_intervals": M - 1,
               "full_bin_grid_hz": FS / N / (M - 1),
+              "short_czt_points": SHORT_M, "short_czt_intervals": SHORT_M - 1,
+              "short_full_bin_grid_hz": FS / N / (SHORT_M - 1),
               "dense_czt_points": DENSE_M, "dense_czt_intervals": DENSE_M - 1,
               "dense_full_bin_grid_hz": FS / N / (DENSE_M - 1)}
     with TemporaryDirectory(prefix="bluestein-verify-", ignore_cleanup_errors=True) as directory:
@@ -392,6 +409,7 @@ def main():
         library = build_bridge(temp/"current", Path(gcc))
         report["direct_czt_points"] = library.direct_points()
         report["max_spectrum_error_relative_to_peak"] = verify_transform(library, kaiser)
+        report["short_spectrum_error_relative_to_peak"] = verify_transform(library, kaiser, SHORT_M)
         report["dense_spectrum_error_relative_to_peak"] = verify_transform(library, kaiser, DENSE_M)
         print("PASS Bluestein spectra against SciPy CZT", flush=True)
         if args.baseline_ref:

@@ -138,6 +138,8 @@ function chirpMethodLabel(algorithm) {
  if(algorithm===9) return 'MCU · Hann · FFT + Bluestein CZT (1024)';
  if(algorithm===10) return 'MCU · Hann · FFT + 局部 CZT (33)';
  if(algorithm===11) return 'MCU · Kaiser β=4 · FFT + 局部 CZT (33)';
+ if(algorithm===12) return 'MCU · Kaiser β=4 · FFT + Bluestein CZT (33)';
+ if(algorithm===13) return 'MCU · Hann · FFT + Bluestein CZT (33)';
  if(!Number.isInteger(algorithm)||algorithm<0||algorithm>=6) return '算法信息未随本帧上报。';
  const windowName=algorithm<3?'Hann':'Kaiser β=4';
  const peakMethods=['FFT 整数频点','FFT + 三点对数谱插值','FFT + 局部 CZT'];

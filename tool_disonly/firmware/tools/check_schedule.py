@@ -23,7 +23,7 @@ typedef struct { unsigned ISR; } USART_TypeDef;
 typedef struct { USART_TypeDef *Instance; } UART_HandleTypeDef;
 static USART_TypeDef uart_regs;
 static UART_HandleTypeDef huart4 = { &uart_regs };
-static struct { uint32_t CYCCNT, CTRL; } dwt = { UINT32_MAX - 170000u, 0 };
+static struct { uint32_t CYCCNT, CTRL; } dwt = { UINT32_MAX - 1700000u, 0 };
 static struct { uint32_t DEMCR; } core_debug;
 #define DWT (&dwt)
 #define CoreDebug (&core_debug)
@@ -40,21 +40,28 @@ static struct { uint32_t DEMCR; } core_debug;
 #define UART_RXDATA_FLUSH_REQUEST 1u
 #define UART_FLAG_RXNE 1u
 #define RESET 0u
-#define __HAL_UART_GET_FLAG(u, flags) (input_byte)
+#define __HAL_UART_GET_FLAG(u, flags) (input_count)
 #define __HAL_UART_CLEAR_FLAG(u, flags) ((void)(u))
 #define __HAL_UART_SEND_REQ(u, req) ((void)(u))
 static const uint32_t SystemCoreClock = 170000000u;
 static uint32_t now_us, tx_start_us, rx_start_us;
-static uint8_t input_byte;
+static uint8_t input_bytes[8];
+static unsigned input_count;
 static uint32_t app_temperature_source = 2u;
 static bool rx_frame_done, rx_dma_error, acquisition_active;
 static uint16_t rx_buffer[RX_SAMPLES];
 static bool valid_distance = true;
 static uint32_t dsp_us = 47800u;
+static uint32_t uart_us = 1042u;
+static HAL_StatusTypeDef uart_result = HAL_OK;
+static HAL_StatusTypeDef timing_result = HAL_OK;
+static bool queue_stop_during_dsp;
 static bool temperature_due, temperature_busy;
 static uint32_t temperature_done_at, temperature_reads;
-static unsigned frames;
-static uint32_t packet_start[100], packet_range[100];
+static uint32_t temperature_speed_mm_s = 350280u;
+static unsigned frames, stops, starts;
+static uint32_t packet_range[100], packet_tx_start[100], packet_round_us[100], packet_timing_end[100];
+static uint32_t last_distance_end_us;
 
 static uint32_t HAL_GetTick(void)
 {
@@ -65,14 +72,22 @@ static HAL_StatusTypeDef HAL_UART_Receive(UART_HandleTypeDef *uart,
                                          uint8_t *out, unsigned bytes, unsigned timeout)
 {
     assert(uart == &huart4 && bytes == 1u && timeout == 0u);
-    *out = input_byte;
-    input_byte = 0u;
+    assert(input_count);
+    *out = input_bytes[0];
+    --input_count;
+    for (unsigned i = 0; i < input_count; ++i) input_bytes[i] = input_bytes[i + 1];
     return HAL_OK;
 }
 
 static uint32_t u32_from_le(const uint8_t *p)
 {
     return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static void queue_input(uint8_t value)
+{
+    assert(input_count < sizeof(input_bytes));
+    input_bytes[input_count++] = value;
 }
 """
 
@@ -94,15 +109,34 @@ static void advance(uint32_t microseconds)
 static HAL_StatusTypeDef HAL_UART_Transmit(UART_HandleTypeDef *uart,
                                           const uint8_t *data, size_t length, unsigned timeout)
 {
-    assert(uart == &huart4 && length == 12u && timeout == 3u);
-    assert(frames < sizeof packet_range / sizeof packet_range[0]);
-    assert(data[0] == 'D' && data[1] == 'R');
+    assert(uart == &huart4 && timeout == 3u);
+    assert(!acquisition_active && !app_tx_active);
     assert(u32_from_le(data + 2) == app_frame_count);
-    assert(protocol_crc16(data, 10u) == (uint16_t)(data[10] | data[11] << 8));
-    packet_range[frames] = u32_from_le(data + 6);
-    packet_start[frames++] = now_us;
-    advance(1042u);
-    return HAL_OK;
+    assert(protocol_crc16(data, length - 2u) ==
+           (uint16_t)(data[length - 2u] | data[length - 1u] << 8));
+    assert(data[0] == 'D');
+    if (data[1] == 'R') {
+        assert(length == RX_DISTANCE_PACKET_SIZE);
+        assert(frames < sizeof packet_range / sizeof packet_range[0]);
+        packet_range[frames] = u32_from_le(data + 6);
+        packet_tx_start[frames++] = tx_start_us;
+        advance(uart_us);
+        last_distance_end_us = now_us;
+        return uart_result;
+    }
+    assert(data[1] == 'T' && length == RX_DISTANCE_TIMING_SIZE);
+    assert((unsigned)(data[10] | data[11] << 8) == APP_CHIRP_METHOD);
+    const uint32_t round_us = u32_from_le(data + 6);
+    advance(1216u);
+    if (round_us == 0u) {
+        assert(!distance_streaming && app_state == APP_STATE_IDLE);
+        ++stops;
+    } else {
+        assert(frames != 0u && round_us == last_distance_end_us - tx_start_us);
+        packet_round_us[frames - 1u] = round_us;
+        packet_timing_end[frames - 1u] = now_us;
+    }
+    return timing_result;
 }
 
 static bool FakeDSP(ChirpDspResult *result)
@@ -110,6 +144,11 @@ static bool FakeDSP(ChirpDspResult *result)
     *result = (ChirpDspResult){ .beat_millihz = 354295u, .range_mm = 310u,
                               .valid = valid_distance };
     advance(dsp_us);
+    if (queue_stop_during_dsp) {
+        queue_stop_during_dsp = false;
+        queue_input('K');
+        queue_input('s');
+    }
     return true;
 }
 #define chirp_dsp_process_method_mm_s(samples, count, rate, mark, f0, f1, len, c, minr, maxr, method, result) FakeDSP(result)
@@ -125,6 +164,7 @@ static bool App_TemperatureProcess(bool may_start)
     if (temperature_busy) {
         if (now_us < temperature_done_at) return true;
         temperature_busy = false;
+        temperature_speed_mm_s += 606u;
         return false;
     }
     if (temperature_due && may_start) {
@@ -141,7 +181,7 @@ static bool App_TemperatureProcess(bool may_start)
 static TemperatureSnapshot App_TemperatureSnapshot(uint32_t now)
 {
     (void)now;
-    return (TemperatureSnapshot){ .sound_speed_mm_s = 350280u, .valid = true };
+    return (TemperatureSnapshot){ .sound_speed_mm_s = temperature_speed_mm_s, .valid = true };
 }
 
 static HAL_StatusTypeDef BasicConfigureChirp(void)
@@ -173,6 +213,7 @@ static void App_StopRxFrame(void)
 
 static HAL_StatusTypeDef BasicStartTx(void)
 {
+    ++starts;
     app_tx_active = 1u;
     tx_start_us = now_us;
     tx_started_cycles = DWT->CYCCNT;
@@ -203,81 +244,91 @@ static void run_for(uint32_t microseconds)
 
 static void command(uint8_t value)
 {
-    input_byte = value;
+    queue_input(value);
     App_BasicProcess();
-    assert(input_byte == 0u);
+    assert(input_count == 0u);
+}
+
+static void check_back_to_back(unsigned first)
+{
+    for (unsigned i = first + 1u; i < frames; ++i) {
+        /* Only the next foreground poll (100 us) and setup (2300 us) intervene. */
+        assert(packet_tx_start[i] - packet_timing_end[i - 1u] == 2400u);
+    }
 }
 
 int main(void)
 {
     app_rx_sample_rate_hz = 500000u;
     dsp_us = 45500u;
-    command('D');
-    run_for(335000u);
-    assert(frames == 4u);
-    for (unsigned i = 0; i < 4u; ++i) {
-        assert(packet_range[i] == 310256u);
-        if (i != 0u) {
-            const uint32_t interval = packet_start[i] - packet_start[i - 1u];
-            assert(interval >= 82800u && interval <= 83200u);
-        }
-    }
-    const uint32_t fast_interval_us = packet_start[1] - packet_start[0];
-    assert(app_distance_max_us >= 81000u && app_distance_max_us < 83000u);
-    assert(app_distance_deadline_misses == 0u);
-    valid_distance = false;
-    run_for(80000u);
-    assert(frames == 5u && packet_range[4] == RX_DISTANCE_INVALID);
-    command('s');
-    run_for(300000u);
-    assert(!distance_streaming && !app_tx_active && frames == 5u);
-
-    /* A round that is longer than 83 ms keeps streaming within the 100 ms budget. */
-    valid_distance = true;
-    dsp_us = 47800u;
-    const unsigned slower_origin = frames;
-    command('D');
-    run_for(370000u);
-    assert(frames >= slower_origin + 4u && distance_streaming);
-    const uint32_t slower_interval_us = packet_start[slower_origin+1u] - packet_start[slower_origin];
-    assert(slower_interval_us >= 83800u && slower_interval_us < 85000u);
-    assert(app_distance_deadline_misses == 0u);
-    /* A due ADC5 read may use the remaining slack before 100 ms. */
     temperature_due = true;
-    run_for(300000u);
-    assert(temperature_reads == 1u && distance_streaming);
-    assert(app_distance_deadline_misses == 0u);
-    uint32_t longest_interval_us = 0u;
-    for (unsigned i = slower_origin + 1u; i < frames; ++i) {
-        const uint32_t interval = packet_start[i] - packet_start[i - 1u];
-        assert(interval < 100000u);
-        if (interval > longest_interval_us) longest_interval_us = interval;
-    }
-    assert(longest_interval_us >= 93000u);
+    command('D');
+    run_for(360000u);
+    assert(frames >= 4u && distance_streaming);
+    assert(temperature_reads == 1u && !temperature_busy);
+    assert(packet_range[0] == 310256u);
+    uint32_t new_range_um = (uint32_t)(((uint64_t)temperature_speed_mm_s * 354295u + 200000u) / 400000u);
+    assert(new_range_um != packet_range[0] && packet_range[1] == new_range_um);
+    assert(app_distance_frame_us == 79342u && app_distance_max_us == 79342u);
+    assert(app_uart_frame_bytes == RX_DISTANCE_PACKET_SIZE + RX_DISTANCE_TIMING_SIZE);
+    check_back_to_back(0u);
+    const uint32_t fast_interval = packet_tx_start[1] - packet_tx_start[0];
+    assert(fast_interval < 100000u);
     command('s');
-    const unsigned before_overrun = frames;
+    assert(!distance_streaming && !app_tx_active && stops == 1u);
 
-    valid_distance = true;
+    /* The 100-ms boundary has no effect on the result or the next start. */
     dsp_us = 150000u;
+    const unsigned slow = frames;
+    command('D');
+    run_for(620000u);
+    assert(frames >= slow + 3u && distance_streaming);
+    check_back_to_back(slow);
+    for (unsigned i = slow; i < frames; ++i) {
+        assert(packet_range[i] == new_range_um);
+        assert(packet_round_us[i] == 183842u);
+    }
+    assert(app_distance_max_us == 183842u);
+    const uint32_t slow_interval = packet_tx_start[slow + 1u] - packet_tx_start[slow];
+    command('s');
+    assert(stops == 2u);
+
+    /* Invalid ranges still report the time spent in the round. A queued STOP
+       behind a keepalive during DSP is consumed before a second TX can start. */
+    valid_distance = false;
+    queue_stop_during_dsp = true;
+    const unsigned invalid = frames, starts_before_stop = starts;
     command('D');
     run_for(250000u);
-    assert(frames == before_overrun + 1u && packet_range[before_overrun] == RX_DISTANCE_DEADLINE_MISS);
-    assert(app_distance_deadline_misses == 1u && !distance_streaming);
-    command('K');
-    run_for(200000u);
-    assert(frames == before_overrun + 1u);
+    assert(frames == invalid + 1u && starts == starts_before_stop + 1u);
+    assert(packet_range[invalid] == RX_DISTANCE_INVALID && packet_round_us[invalid] == 183842u);
+    assert(!distance_streaming && stops == 3u);
 
-    dsp_us = 47800u;
+    /* A UART failure still ends the stream, including failure of the timing record. */
+    valid_distance = true;
+    dsp_us = 45500u;
+    for (unsigned packet = 0u; packet < 2u; ++packet) {
+        const unsigned failed = frames, errors_before = app_uart_send_errors;
+        uart_result = packet == 0u ? HAL_TIMEOUT : HAL_OK;
+        timing_result = packet == 1u ? HAL_TIMEOUT : HAL_OK;
+        command('D');
+        run_for(250000u);
+        assert(frames == failed + 1u && !distance_streaming);
+        assert(app_uart_send_errors == errors_before + 1u && app_uart_last_status == HAL_TIMEOUT);
+        if (packet == 0u) assert(packet_round_us[failed] == 0u);
+    }
+    uart_result = timing_result = HAL_OK;
+
     command('D');
     run_for(1000000u);
     command('K');
     run_for(1100000u);
     assert(distance_streaming);
-    run_for(1000000u);
-    assert(!distance_streaming && !app_tx_active && !acquisition_active);
-    printf("PASS simulated intervals: fast %.3f ms, slower round %.3f ms, temperature %.3f ms\n",
-           fast_interval_us / 1000.0, slower_interval_us / 1000.0, longest_interval_us / 1000.0);
-    puts("PASS exactly 12 UART bytes per result, fractional distance, invalid sentinel, stop, budget and keepalive");
+    run_for(1100000u);
+    assert(!distance_streaming && !app_tx_active && !acquisition_active && stops == 3u);
+    printf("PASS simulated TX spacing: fast %.3f ms, slow %.3f ms\n",
+           fast_interval / 1000.0, slow_interval / 1000.0);
+    puts("PASS TX-to-distance timing, same sequence and algorithm, invalid ranges, temperature, STOP and UART failures");
 }
 """
 
@@ -294,8 +345,6 @@ def main():
     source = (core / "Src/mcu_acquisition_control.c").read_text(encoding="utf-8")
     config_names = "RX_SAMPLES|APP_CHIRP_START_HZ|APP_CHIRP_END_HZ|APP_CHIRP_DURATION_US|APP_CHIRP_MAX_RANGE_MM|APP_CHIRP_SIM_TX_MARKER_SAMPLE|APP_CHIRP_SIM_ECHO_PEAK_CODES"
     defines = re.findall(r"^#define (?:" + config_names + r") .+$", header, re.M)
-    defines.append(re.search(r"^#define APP_TEMPERATURE_ADC_TIMEOUT_MS .+$",
-                   (core / "Inc/temperature_monitor.h").read_text(), re.M)[0])
     enums = header[header.index("enum {"):header.index("/* Public globals")]
     public = source[source.index("volatile uint32_t app_command;"):source.index("static bool uart_pin_test_active;")]
     state = source[source.index("static volatile uint32_t tx_dma_error;"):source.index("static void BasicPollSerialCommand(void)")]

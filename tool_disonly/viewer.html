@@ -30,7 +30,7 @@ button{cursor:pointer}button.primary{background:#176d9c;color:white;border-color
  <div class="row connection-row"><label>串口 <select id="port"><option value="">请选择 COM 口</option></select></label>
  <button id="refresh">刷新端口</button><span class="connection-actions"><button id="connect" class="primary">连接</button><select id="language" aria-label="Language"><option value="zh">中文</option><option value="en">English</option></select></span>
  <span class="tag">115200 · 8N1 · 3.3 V TTL</span></div>
- <div class="row"><label>模式 <select id="mode"><option value="distance" selected>仅距离 · 10 Hz</option><option value="rx">仅接收 RX</option><option value="burst">40 kHz 短脉冲 TX+RX</option><option value="chirp">Chirp 调试 · 1024 I/Q 点</option><option value="chirp_raw">Chirp 调试 · 16384 原始 ADC 点</option></select></label><button id="continuous" class="primary" disabled>开始连续</button><button id="acquire" disabled>采集一帧</button>
+ <div class="row"><label>模式 <select id="mode"><option value="distance" selected>仅距离</option><option value="rx">仅接收 RX</option><option value="burst">40 kHz 短脉冲 TX+RX</option><option value="chirp">Chirp 调试 · 1024 I/Q 点</option><option value="chirp_raw">Chirp 调试 · 16384 原始 ADC 点</option></select></label><button id="continuous" class="primary" disabled>开始连续</button><button id="acquire" disabled>采集一帧</button>
  <button id="save" disabled>保存当前帧 CSV</button><button id="demo">离线演示</button>
  <label class="fit-toggle"><input id="fit-enabled" type="checkbox" aria-controls="fit-settings" aria-expanded="false"> 显示拟合</label></div>
  <div id="fit-settings" class="fit-settings" hidden>
@@ -46,8 +46,10 @@ button{cursor:pointer}button.primary{background:#176d9c;color:white;border-color
 <div id="distancepanel" class="panel">
  <div class="charthead"><strong id="source">尚未收到数据</strong><span id="frameinfo" class="tag">等待采样</span></div>
  <div id="distance"></div><small id="methodinfo"></small>
+ <div id="timinginfo" class="temperature-note" hidden></div>
  <div id="temperatureinfo" class="temperature-note">收到帧后显示温补状态。</div>
 </div>
+<div id="spectrumpanel" class="panel" hidden><strong id="spectrumtitle">拍频频谱</strong><br><small>PC 根据收到的 1024 个 I/Q 点重绘。拍频和距离结果来自 MCU。功率归一化到谱峰，展示两侧谱的较强值。</small><canvas id="spectrum" aria-label="基带拍频频谱"></canvas></div>
 <div id="wavepanel" class="panel" hidden>
  <div class="row"><label>基带显示 <select id="signalview"><option value="magnitude">合成幅值 · 单曲线</option><option value="power">相对强度 · I²+Q²</option><option value="iq">I / Q 调试双曲线</option></select></label><label>纵轴 <select id="unit"><option value="code">数字幅值</option><option value="voltage">估算电压 V</option></select></label>
  <label><input id="center" type="checkbox"> 去均值</label>
@@ -58,11 +60,10 @@ button{cursor:pointer}button.primary{background:#176d9c;color:white;border-color
  <div id="stats"></div>
 </div>
 <div id="historypanel" class="panel"><div class="charthead"><strong>连续距离结果 · 最近 60 秒</strong><button id="savehistory" disabled>保存距离记录 CSV</button></div><div id="historysummary" class="temperature-note">点击“开始连续”后显示距离趋势。</div><canvas id="historyplot" aria-label="连续距离趋势"></canvas><small>无效距离会留空，最多保留最近 650 帧。</small></div>
-<div id="spectrumpanel" class="panel" hidden><strong id="spectrumtitle">拍频频谱</strong><br><small>PC 根据收到的 1024 个 I/Q 点重绘。拍频和距离结果来自 MCU。功率归一化到谱峰，展示两侧谱的较强值。</small><canvas id="spectrum" aria-label="基带拍频频谱"></canvas></div>
 <div class="panel"><div id="status">正在连接本地显示服务……</div><div id="error" role="alert"></div>
  <small id="counters">接收 0 字节 · 有效帧 0 · CRC 错误 0</small><br>
  <small id="parserdiag" style="color:#b52727;white-space:pre-wrap"></small><br>
- <small>仅距离每帧 12 字节。I/Q 和原始 ADC 模式用于单独查看波形。</small>
+ <small>仅距离模式上传距离和计时。I/Q 和原始 ADC 模式用于查看波形。</small>
 </div>
 </main>
 <script>
@@ -71,10 +72,10 @@ const el=id=>document.getElementById(id);
 let language='zh';try{language=localStorage.getItem('rx_viewer_language')==='en'?'en':'zh';}catch(e){}
 const translations=new Map([
   ['RX 波形查看器 · tool_disonly','RX Waveform Viewer · tool_disonly'],
-  ['仅距离 · 10 Hz','Distance only · 10 Hz'],['串口实测 · 仅距离','UART measurement · distance only'],
+  ['仅距离','Distance only'],['串口实测 · 仅距离','UART measurement · distance only'],
   ['Chirp 调试 · 1024 I/Q 点','Chirp debug · 1024 I/Q samples'],
   ['「仅距离」连续接收测距结果。需要检查信号时，可切换到 I/Q 或原始 ADC 调试。','Distance-only mode streams range results. Select I/Q or raw ADC debug to inspect the signal.'],
-  ['仅距离每帧 12 字节。I/Q 和原始 ADC 模式用于单独查看波形。','Distance-only frames are 12 bytes. I/Q and raw ADC modes display waveforms.'],
+  ['仅距离模式上传距离和计时。I/Q 和原始 ADC 模式用于查看波形。','Distance mode sends range and timing. I/Q and raw ADC modes display waveforms.'],
   ['无效距离会留空，最多保留最近 650 帧。','Invalid ranges are left blank. Up to 650 recent frames are retained.'],
   ['点击“开始连续”后显示距离趋势。','Start continuous acquisition to display the distance trend.'],
  ['显示拟合','Show linear fit'],['系数 a','Scale a'],['偏移 b','Offset b'],
@@ -113,6 +114,8 @@ const translations=new Map([
  ['本帧已使用外部 NTC 温度补偿声速，未上报温度数值。','Sound speed was temperature-compensated. This frame did not report the temperature value.'],
  ['温补状态冲突；本帧距离不应使用。','Conflicting temperature flags: do not use this range.'],['本帧未提供温补状态，可能来自旧固件。','No temperature status was reported; this may be older firmware.'],['本帧不携带温度状态，可正常检查接收波形。','This frame has no temperature metadata. Its waveform remains available.'],
  ['本帧无有效候选距离','No valid range candidate in this frame'],['候选距离','Candidate distance'],
+ ['上次距离','Last distance'],['上次拟合距离','Last fitted distance'],['历史结果','Previous result'],
+ ['串口实收','Host receive rate'],['发射到距离发完','TX start to range sent'],['最快有效轮次','Fastest valid measurement'],
  ['FFT 整数频点','FFT peak bin'],['FFT + 三点对数谱插值','FFT + three-point log-power interpolation'],['FFT + 局部 CZT','FFT + local CZT'],
  ['算法信息未随本帧上报。','Algorithm metadata was not reported.'],
  ['已混频 → 5 kHz 低通 → 16 倍抽取；31.25 kS/s，奈奎斯特频率 15.625 kHz。首点对应 ADC 第 15 点（30 µs），低通另有约 128 µs 群延迟。','Mixed → 5 kHz low-pass → decimated by 16; 31.25 kS/s, Nyquist 15.625 kHz. The first point is ADC sample 15 (30 µs); the FIR adds about 128 µs group delay.'],
@@ -145,6 +148,8 @@ function chirpMethodLabel(algorithm) {
  if(algorithm===9) return 'MCU · Hann · FFT + Bluestein CZT (1024)';
  if(algorithm===10) return 'MCU · Hann · FFT + 局部 CZT (33)';
  if(algorithm===11) return 'MCU · Kaiser β=4 · FFT + 局部 CZT (33)';
+ if(algorithm===12) return 'MCU · Kaiser β=4 · FFT + Bluestein CZT (33)';
+ if(algorithm===13) return 'MCU · Hann · FFT + Bluestein CZT (33)';
  if(!Number.isInteger(algorithm)||algorithm<0||algorithm>=6) return '算法信息未随本帧上报。';
  const windowName=algorithm<3?'Hann':'Kaiser β=4';
  const peakMethods=['FFT 整数频点','FFT + 三点对数谱插值','FFT + 局部 CZT'];
@@ -155,7 +160,7 @@ const staticTextNodes=[];const textWalker=document.createTreeWalker(document.bod
 while(textWalker.nextNode()){const node=textWalker.currentNode;if(!['SCRIPT','STYLE'].includes(node.parentElement?.tagName)&&/[\u3400-\u9fff]/.test(node.nodeValue))staticTextNodes.push([node,node.nodeValue]);}
 function applyLanguage(){document.documentElement.lang=language==='en'?'en':'zh-CN';document.title=tr('RX 波形查看器');el('language').value=language;for(const [node,original] of staticTextNodes)node.nodeValue=tr(original);for(const option of el('port').options)if(option.dataset.label)option.textContent=tr(option.dataset.label);for(const [id,name] of [['plot','ADC 波形图'],['historyplot','连续距离趋势'],['spectrum','基带拍频频谱']])el(id).setAttribute('aria-label',tr(name));draw();drawHistory();poll();}
 let frame=null,revision=-1,connected=false,view=null,drag=null,polling=false,actionBusy=false,continuous=false,history=[];
-let connectedPort='',distanceRate=null;
+let connectedPort='',distanceRate=null,distanceLive=false,distanceBestRoundUs=null;
 function newPageId(){
  return Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,'0')).join('');
 }
@@ -180,7 +185,8 @@ function drawDistance(){
  if(!frame||(frame.kind!=='distance'&&!(frame.flags&4))){setText('distance','');return;}
  const distance=currentRangeMm();
  if(distance===null){setText('distance','本帧无有效候选距离');return;}
- if(!enabled){setText('distance',`候选距离 ${distance.toFixed(2)} mm`);return;}
+ const previousResult=frame.kind==='distance'&&!distanceLive;
+ if(!enabled){setText('distance',`${previousResult?'上次距离':'候选距离'} ${distance.toFixed(2)} mm`);return;}
  if(!parametersValid){setText('distance','拟合参数无效');return;}
  const fitted=a*distance+b;
  if(!Number.isFinite(fitted)){
@@ -188,7 +194,7 @@ function drawDistance(){
   setText('distance','拟合结果超出数值范围。');
   return;
  }
- setText('distance',`拟合距离 ${fitted.toFixed(2)} mm`);
+ setText('distance',`${previousResult?'上次拟合距离':'拟合距离'} ${fitted.toFixed(2)} mm`);
 }
 async function api(path,data,keepalive=false){
  const opts=data===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json','X-RX-Viewer':'1'},body:JSON.stringify(data),keepalive};
@@ -215,7 +221,10 @@ async function poll(){
   if(connected&&el('port').value!==connectedPort)el('port').value=connectedPort;
   setText('connect',connected?'断开':'连接');el('port').disabled=connected;
    const wasContinuous=continuous;
-   continuous=s.auto;distanceRate=s.frequency_hz;
+   continuous=s.auto;
+   distanceLive=typeof s.distance_live==='boolean'?s.distance_live:(s.connected&&s.auto&&s.auto_mode==='distance');
+   distanceRate=distanceLive?s.frequency_hz:null;
+   distanceBestRoundUs=s.distance_best_round_us;
    if(continuous||(revision<0&&s.frame&&s.auto_mode))el('mode').value=s.auto_mode;
    el('acquire').disabled=!connected||s.waiting||continuous||el('mode').value==='distance';
    el('mode').disabled=s.waiting||continuous;
@@ -232,7 +241,7 @@ async function poll(){
      if(!previous||!frame||previous.kind!==frame.kind||previous.payload_format!==frame.payload_format||previous.samples?.length!==frame.samples?.length)view=null;
      if(frame?.samples&&!view)view=[0,duration()];
      draw();
-   }else if(frame?.kind==='distance')drawDistanceFrame();
+   }else if(frame?.kind==='distance'){drawDistance();drawDistanceFrame();}
  }catch(e){setText('status','本地服务没有响应，请保持 Python 程序窗口打开。');}
  finally{polling=false;}
 }
@@ -241,14 +250,22 @@ function duration(){return frame?.samples?.length?Math.max(sampleOffsetMs()+(fra
 function vref(){const v=Number(el('vref').value);if(!Number.isFinite(v)||v<=0||v>5)throw new Error(tr('VREF 请输入 0～5 V 范围内的数值，例如 3.3。'));return v;}
 function geometry(){const w=el('plot').clientWidth,h=el('plot').clientHeight;return{w,h,l:76,r:20,t:28,b:46,pw:w-96,ph:h-74};}
 function drawDistanceFrame(){
- const rate=Number.isFinite(distanceRate)?` · ${distanceRate.toFixed(2)} Hz`:'';
+ const rate=Number.isFinite(distanceRate)?` · 串口实收 ${distanceRate.toFixed(2)} Hz`:'';
  setText('source','串口实测 · 仅距离');
  el('source').className='';
- setText('frameinfo',`帧 ${frame.sequence} · 12 字节${rate}`);
+ setText('frameinfo',`帧 ${frame.sequence}${rate}${distanceLive?'':' · 历史结果'}`);
  setText('methodinfo',chirpMethodLabel(frame.algorithm));
+ const timing=[];
+ if(frame.round_us>0&&Number.isFinite(frame.round_hz))
+  timing.push(`发射到距离发完 ${(frame.round_us/1000).toFixed(2)} ms (${frame.round_hz.toFixed(2)} Hz)`);
+ if(distanceBestRoundUs>0)
+  timing.push(`最快有效轮次 ${(1e6/distanceBestRoundUs).toFixed(2)} Hz`);
+ el('timinginfo').hidden=!timing.length;
+ setText('timinginfo',timing.join(' · '));
 }
 function draw(){
  drawDistance();
+ el('timinginfo').hidden=true;
  const distanceOnly=frame?.kind==='distance'||(!frame&&el('mode').value==='distance');
  el('wavepanel').hidden=distanceOnly;
  el('temperatureinfo').hidden=distanceOnly;
@@ -369,7 +386,8 @@ function downloadCsv(rows,name){
 }
  el('save').onclick=()=>{if(!frame)return;
  if(frame.kind==='distance'){
-  downloadCsv(['sequence,range_mm,status',[frame.sequence,frame.range_mm??'',frame.status].join(',')],`distance_${frame.sequence}.csv`);
+  const columns=['sequence','range_mm','status','algorithm','round_us','round_hz'];
+  downloadCsv([columns.join(','),columns.map(key=>frame[key]??'').join(',')],`distance_${frame.sequence}.csv`);
   return;
  }
  try{const ref=vref(),rows=['source,sequence,sample_rate_hz,flags,tx_start_sample,chirp_start_hz,chirp_end_hz,chirp_duration_us,range_candidate_mm,beat_millihz,peak_ratio_x100,dsp_cycles,sample_index,time_us,adc_code,vref_V,estimated_adc_voltage_V,temperature_status,range_precise_mm'];
@@ -383,7 +401,7 @@ function downloadCsv(rows,name){
  }catch(e){setText('error',e.message);}};
 el('savehistory').onclick=()=>{
  const columns=history[0]?.status
-  ?['elapsed_s','timestamp_s','sequence','range_mm','valid','status','algorithm']
+  ?['elapsed_s','timestamp_s','sequence','range_mm','valid','status','algorithm','round_us','round_hz']
   :['elapsed_s','timestamp_s','sequence','range_mm','valid','beat_hz','peak_ratio','dsp_ms','temperature_status','sound_speed_mm_s','algorithm'];
  const rows=[columns.join(',')];for(const p of history)rows.push(columns.map(k=>p[k]??'').join(','));
  downloadCsv(rows,`distance_history_${Date.now()}.csv`);

@@ -42,7 +42,10 @@ class OriginalViewerTest(TestCase):
                 try:
                     page = browser.new_page()
                     page.goto(f"http://127.0.0.1:{server.server_port}/")
-                    for method, window in ((10, "Hann"), (11, "Kaiser β=4")):
+                    for method, window, variant in (
+                        (10, "Hann", "局部 CZT"), (11, "Kaiser β=4", "局部 CZT"),
+                        (12, "Kaiser β=4", "Bluestein CZT"), (13, "Hann", "Bluestein CZT"),
+                    ):
                         frame = Frame(method, 31250, 0x2E, (10, 100, -80, 20)*256,
                             chirp_start_hz=38000, chirp_end_hz=42000, chirp_duration_us=20000,
                             adc_sample_rate_hz=500000, sound_speed_mm_s=343000,
@@ -54,7 +57,9 @@ class OriginalViewerTest(TestCase):
                         with session.lock:
                             session.frame = decoded[0]
                             session.revision += 1
-                        expect(page.locator("#methodinfo")).to_have_text(f"MCU · {window} · FFT + 局部 CZT (33)")
+                        expect(page.locator("#methodinfo")).to_have_text(
+                            f"MCU · {window} · FFT + {variant} (33)"
+                        )
                         self.assertEqual(session.snapshot()["frame"]["spectrum_window"], window)
                 finally:
                     browser.close()

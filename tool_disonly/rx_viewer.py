@@ -180,11 +180,12 @@ class Session:
                 self.disconnect("页面已关闭或失去连接，串口已自动释放。")
                 return
             count, previous_mode = self.io.distance_total, self.io.mode
+            timed_count = self.io.distance_timings
             self.io.poll()
             new_count = self.io.distance_total - count
             if new_count > 0:
                 self.frames_received += new_count
-                self.revision += new_count
+            self.revision += new_count + self.io.distance_timings - timed_count
             if previous_mode == "debug" and self.io.mode == "idle":
                 if self.io.debug_frame is None:
                     self.debug_auto = False
@@ -206,7 +207,7 @@ class Session:
         payload["range_precise_mm"] = range_precise_mm(frame)
         if frame.payload_format == 1:
             x = np.asarray(frame.samples) + 1j * np.asarray(frame.samples_q)
-            hann = frame.algorithm in (0, 1, 2, 7, 9, 10)
+            hann = frame.algorithm in (0, 1, 2, 7, 9, 10, 13)
             window = np.hanning(len(x)) if hann else np.kaiser(len(x), 4)
             power = np.abs(np.fft.fft(x * window)) ** 2
             bins = np.arange(len(x) // 2 + 1)
@@ -233,7 +234,7 @@ class Session:
                     "timestamp_s": self.distance_started + record.elapsed_s,
                     "sequence": record.sequence, "range_mm": record.distance_mm,
                     "valid": record.distance_mm is not None, "status": record.status,
-                    "algorithm": 65535,  # The 12-byte distance packet has no method ID.
+                    "algorithm": record.algorithm, "round_us": record.round_us, "round_hz": record.round_hz,
                 } for record in list(self.io.history)[-HISTORY_LIMIT:]]
                 if history:
                     frame = {"kind": "distance", **history[-1]}
@@ -249,6 +250,8 @@ class Session:
                 "bytes_received": self.io.bytes_received, "frames_received": self.frames_received,
                 "distance_invalid": self.io.distance_invalid if distance_mode else None,
                 "frequency_hz": self.io.frequency_hz if distance_mode else None,
+                "distance_best_round_us": self.io.distance_best_round_us if distance_mode else None,
+                "distance_live": self.io.distance_live if distance_mode else False,
                 "bad_crc": self.io.distance_parser.bad_crc if distance_mode else parser.bad_crc,
                 "bad_headers": 0 if distance_mode else parser.bad_headers,
                 "last_header_error": "" if distance_mode else parser.last_header_error,

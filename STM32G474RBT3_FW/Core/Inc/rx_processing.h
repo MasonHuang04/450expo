@@ -31,7 +31,9 @@
 #define CHIRP_METHOD_HANN_BLUESTEIN_1024 9u
 #define CHIRP_METHOD_HANN_CZT_33 10u
 #define CHIRP_METHOD_KAISER_CZT_33 11u
-#define CHIRP_DSP_METHOD_COUNT 12u
+#define CHIRP_METHOD_KAISER_BLUESTEIN_33 12u
+#define CHIRP_METHOD_HANN_BLUESTEIN_33 13u
+#define CHIRP_DSP_METHOD_COUNT 14u
 /* The FFT search band is calculated from the configured range limits and
    chirp slope; 0.1..1.5 m is approximately 117..1749 Hz at 343 m/s. */
 
@@ -44,7 +46,8 @@ typedef struct {
     uint16_t peak_bin;
     bool valid;
     /* Order: Hann bin/log/CZT, Kaiser beta=4 bin/log/CZT,
-       Kaiser/Hann Bluestein 65, Kaiser/Hann Bluestein 1024, Hann/Kaiser local CZT 33.
+       Kaiser/Hann Bluestein 65, Kaiser/Hann Bluestein 1024,
+       Hann/Kaiser local CZT 33, Kaiser/Hann Bluestein 33.
        The six-method comparison entry points populate slots 0..5 only. */
     uint32_t method_beat_millihz[CHIRP_DSP_METHOD_COUNT];
     uint32_t method_range_mm[CHIRP_DSP_METHOD_COUNT];
@@ -85,7 +88,7 @@ bool chirp_dsp_process_mm_s(const uint16_t *samples, uint32_t count,
    Methods 2/5 use CHIRP_CZT_POINTS direct DFT samples (default 65).
    Methods 10/11 use Hann/Kaiser with a fixed 33-point direct DFT grid.
    Methods 6/7 use Kaiser beta=4/Hann and a 65-point Bluestein CZT near that bin.
-   Methods 8/9 use the same windows with 1024 fine-search points. */
+   Methods 8/9 and 12/13 use the same windows with 1024 and 33 fine-search points, respectively. */
 bool chirp_dsp_process_method_mm_s(const uint16_t *samples, uint32_t count,
     uint32_t sample_rate_hz, uint32_t tx_start_sample, uint32_t chirp_start_hz,
     uint32_t chirp_end_hz, uint32_t chirp_duration_us, uint32_t sound_speed_mm_s,

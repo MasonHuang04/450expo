@@ -205,7 +205,7 @@ class Session:
                 if self.frame.payload_format == 1 and np is not None:
                     # Display only. The reported range remains the MCU result.
                     x = np.asarray(self.frame.samples) + 1j*np.asarray(self.frame.samples_q)
-                    use_hann = 0 <= self.frame.algorithm < 3 or self.frame.algorithm in (7, 9, 10)
+                    use_hann = 0 <= self.frame.algorithm < 3 or self.frame.algorithm in (7, 9, 10, 13)
                     window = np.hanning(len(x)) if use_hann else np.kaiser(len(x), 4)
                     power = np.abs(np.fft.fft(x * window))**2
                     frame['spectrum_window'] = 'Hann' if use_hann else 'Kaiser β=4'

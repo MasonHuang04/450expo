@@ -339,14 +339,10 @@ static bool frame_nominal_speed;
 static bool frame_raw_payload;
 static uint32_t tx_started_cycles, tx_deadline_cycles;
 
-#define DISTANCE_TARGET_PERIOD_MS 83u
-#define DISTANCE_FRAME_BUDGET_MS 100u
 #define DISTANCE_LEASE_MS 2000u
-#define DISTANCE_UART_MARGIN_US 2000u
 
 volatile uint32_t app_distance_frame_us, app_distance_max_us;
-volatile uint32_t app_distance_deadline_misses;
-static uint32_t distance_next_tick, distance_keepalive_tick, distance_start_cycles;
+static uint32_t distance_keepalive_tick;
 static bool distance_streaming, frame_distance_only;
 
 static void BasicPollSerialCommand(void)
@@ -362,34 +358,44 @@ static void BasicPollSerialCommand(void)
         ++app_uart_rx_errors;
         return;
     }
-    if (__HAL_UART_GET_FLAG(&huart4, UART_FLAG_RXNE) == RESET) return;
-    if (HAL_UART_Receive(&huart4, &command, 1u, 0u) != HAL_OK) return;
-    if (command == (uint8_t)'s') {
-        app_command = APP_CMD_STOP;
+    /* Process keepalives queued during DSP before deciding to start another TX. */
+    while (__HAL_UART_GET_FLAG(&huart4, UART_FLAG_RXNE) != RESET) {
+        if (HAL_UART_Receive(&huart4, &command, 1u, 0u) != HAL_OK) return;
+        if (command == (uint8_t)'s') {
+            app_command = APP_CMD_STOP;
+            return;
+        }
+        if (distance_streaming) {
+            if (command == (uint8_t)'K') distance_keepalive_tick = HAL_GetTick();
+            continue;
+        }
+        if (command == (uint8_t)'D' && app_state != APP_STATE_BUSY &&
+            app_command == APP_CMD_NONE) {
+            distance_streaming = true;
+            distance_keepalive_tick = HAL_GetTick();
+            app_distance_frame_us = app_distance_max_us = 0u;
+            ++app_uart_rx_requests;
+            continue;
+        }
+        const uint32_t requested = (command == (uint8_t)'r') ? APP_CMD_RX :
+                                   (command == (uint8_t)'b') ? APP_CMD_TX_RX :
+                                   ((command == (uint8_t)'c') || (command == (uint8_t)'C')) ?
+                                       APP_CMD_CHIRP_RX : APP_CMD_NONE;
+        if ((requested != APP_CMD_NONE) && (app_state != APP_STATE_BUSY) &&
+            (app_command == APP_CMD_NONE)) {
+            app_command = requested;
+            if (requested == APP_CMD_CHIRP_RX) app_uart_chirp_raw = (command == (uint8_t)'C');
+            ++app_uart_rx_requests;
+        }
         return;
     }
-    if (command == (uint8_t)'D' && !distance_streaming &&
-        app_state != APP_STATE_BUSY && app_command == APP_CMD_NONE) {
-        distance_streaming = true;
-        distance_next_tick = distance_keepalive_tick = HAL_GetTick();
-        app_distance_frame_us = app_distance_max_us = app_distance_deadline_misses = 0u;
-        ++app_uart_rx_requests;
-        return;
-    }
-    if (distance_streaming) {
-        if (command == (uint8_t)'K') distance_keepalive_tick = HAL_GetTick();
-        return;
-    }
-    uint32_t requested = (command == (uint8_t)'r') ? APP_CMD_RX :
-                         (command == (uint8_t)'b') ? APP_CMD_TX_RX :
-                         ((command == (uint8_t)'c') || (command == (uint8_t)'C')) ?
-                            APP_CMD_CHIRP_RX : APP_CMD_NONE;
-    if ((requested != APP_CMD_NONE) && (app_state != APP_STATE_BUSY) &&
-        (app_command == APP_CMD_NONE)) {
-        app_command = requested;
-        if (requested == APP_CMD_CHIRP_RX) app_uart_chirp_raw = (command == (uint8_t)'C');
-        ++app_uart_rx_requests;
-    }
+}
+
+static HAL_StatusTypeDef BasicSendDistanceTiming(uint32_t round_us)
+{
+    uint8_t packet[RX_DISTANCE_TIMING_SIZE];
+    protocol_encode_distance_timing(packet, app_frame_count, round_us, APP_CHIRP_METHOD);
+    return HAL_UART_Transmit(&huart4, packet, sizeof(packet), 3u);
 }
 
 static void BasicSendDistanceFrame(void)
@@ -398,14 +404,8 @@ static void BasicSendDistanceFrame(void)
         distance_streaming = false;
         return;
     }
-    const uint32_t cycles_per_us = SystemCoreClock / 1000000u;
-    const uint32_t budget_us = DISTANCE_FRAME_BUDGET_MS * 1000u;
-    const uint32_t elapsed_us = (DWT->CYCCNT - distance_start_cycles) / cycles_per_us;
-    const bool budget_exhausted = elapsed_us >= budget_us - DISTANCE_UART_MARGIN_US;
     uint32_t range_um = RX_DISTANCE_INVALID;
-    if (budget_exhausted) {
-        range_um = RX_DISTANCE_DEADLINE_MISS;
-    } else if (app_chirp_result_valid != 0u) {
+    if (app_chirp_result_valid != 0u) {
         /* Preserve the fractional mm of the waveform viewer's range formula. */
         const uint64_t denominator = 2ull * (APP_CHIRP_END_HZ - APP_CHIRP_START_HZ) * 1000000u;
         const uint64_t numerator = (uint64_t)frame_temperature.sound_speed_mm_s *
@@ -416,18 +416,22 @@ static void BasicSendDistanceFrame(void)
     protocol_encode_distance(packet, app_frame_count, range_um);
     app_uart_frame_bytes = sizeof(packet);
     app_uart_busy = 1u;
-    const HAL_StatusTypeDef status = HAL_UART_Transmit(&huart4, packet, sizeof(packet), 3u);
+    HAL_StatusTypeDef status = HAL_UART_Transmit(&huart4, packet, sizeof(packet), 3u);
+    const uint32_t end_cycles = DWT->CYCCNT;
+    if (status == HAL_OK) {
+        ++app_uart_frames_sent;
+        /* HAL_UART_Transmit waits for TC, so the DR result is already on the wire. */
+        app_distance_frame_us = (end_cycles - tx_started_cycles) / (SystemCoreClock / 1000000u);
+        if (app_distance_max_us < app_distance_frame_us) app_distance_max_us = app_distance_frame_us;
+        status = BasicSendDistanceTiming(app_distance_frame_us);
+        app_uart_frame_bytes += RX_DISTANCE_TIMING_SIZE;
+    }
     app_uart_busy = 0u;
     app_uart_last_status = (uint32_t)status;
-    if (status == HAL_OK) ++app_uart_frames_sent;
-    else ++app_uart_send_errors;
-    app_distance_frame_us = (DWT->CYCCNT - distance_start_cycles) / cycles_per_us;
-    if (app_distance_max_us < app_distance_frame_us) app_distance_max_us = app_distance_frame_us;
-    if (budget_exhausted || app_distance_frame_us >= budget_us) {
-        ++app_distance_deadline_misses;
+    if (status != HAL_OK) {
+        ++app_uart_send_errors;
         distance_streaming = false;
     }
-    if (status != HAL_OK) distance_streaming = false;
 }
 
 static void BasicSendRxFrame(void)
@@ -466,6 +470,11 @@ static void BasicSendRxFrame(void)
     header.dsp_cycles = 0u;
     if (chirp_frame) {
         ChirpDspResult result;
+        /* RX and TX have stopped. ADC5 can take a due temperature scan while
+           the CPU processes this frame, even when little inter-frame slack
+           remains. Keep this frame's already captured temperature unchanged. */
+        if (frame_distance_only)
+            (void)App_TemperatureProcess(!acquisition_active && !app_tx_active);
         CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
         DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
         const uint32_t cycle_start = DWT->CYCCNT;
@@ -488,6 +497,9 @@ static void BasicSendRxFrame(void)
             app_chirp_method_range_mm[method] = dsp_ok ? result.method_range_mm[method] : 0u;
         }
         if (frame_distance_only) {
+            /* Publish a completed scan for the NEXT frame. This call also
+               handles a failed scan without starting another conversion. */
+            (void)App_TemperatureProcess(false);
             BasicSendDistanceFrame();
             return;
         }
@@ -956,6 +968,8 @@ void App_BasicProcess(void)
     if (distance_streaming && (uint32_t)(now - distance_keepalive_tick) >= DISTANCE_LEASE_MS)
         command = APP_CMD_STOP;
     if (command == APP_CMD_STOP) {
+        const bool confirm_stop = distance_streaming && (app_command == APP_CMD_STOP) &&
+                                  (app_uart_enabled != 0u);
         distance_streaming = false;
         app_uart_test_mode = 0u;
         app_command = APP_CMD_NONE;
@@ -963,26 +977,22 @@ void App_BasicProcess(void)
         if (acquisition_active) App_StopRxFrame();
         app_rx_valid = 0u;
         app_state = APP_STATE_IDLE;
+        if (confirm_stop) {
+            const HAL_StatusTypeDef status = BasicSendDistanceTiming(0u);
+            app_uart_last_status = (uint32_t)status;
+            if (status != HAL_OK) ++app_uart_send_errors;
+        }
         return;
     }
-    /* Temperature ADC activity completes before a new acoustic acquisition.
-       Its short wait is outside the RX/TX 50 ms timeout and never delays STOP. */
-    const uint32_t temperature_limit_tick = distance_next_tick +
-        (DISTANCE_FRAME_BUDGET_MS - DISTANCE_TARGET_PERIOD_MS);
-    const bool temperature_may_start = (app_state != APP_STATE_BUSY) &&
-        !acquisition_active && !app_tx_active && !app_uart_busy &&
-        (!distance_streaming || (int32_t)(temperature_limit_tick - now) >
-                                  (int32_t)(APP_TEMPERATURE_ADC_TIMEOUT_MS + 2u));
+    /* In distance mode, start due temperature scans alongside DSP. Finish a
+       pending scan before starting a new RX, without a fixed frame interval. */
+    const bool temperature_may_start = !distance_streaming && (app_state != APP_STATE_BUSY) &&
+        !acquisition_active && !app_tx_active && !app_uart_busy;
     if (App_TemperatureProcess(temperature_may_start)) return;
     if (app_state != APP_STATE_BUSY) {
         frame_distance_only = command == APP_CMD_NONE;
         if (frame_distance_only) {
-            const uint32_t start_tick = HAL_GetTick();
-            if (!distance_streaming || (int32_t)(start_tick - distance_next_tick) < 0) return;
-            distance_start_cycles = DWT->CYCCNT;
-            /* Anchor the next target to this actual start. A slow frame
-               finishes before the foreground can start another acquisition. */
-            distance_next_tick = start_tick + DISTANCE_TARGET_PERIOD_MS;
+            if (!distance_streaming) return;
             command = APP_CMD_CHIRP_RX;
         } else {
             distance_streaming = false;

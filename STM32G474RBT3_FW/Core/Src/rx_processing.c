@@ -379,14 +379,18 @@ static bool chirp_dsp_process_impl(const uint16_t *samples, uint32_t count,
     const uint32_t fft_rate_hz = sample_rate_hz / CHIRP_DSP_DECIMATION;
     const bool dense_bluestein = selected == CHIRP_METHOD_KAISER_BLUESTEIN_1024 ||
                                  selected == CHIRP_METHOD_HANN_BLUESTEIN_1024;
-    const bool run_bluestein = dense_bluestein || selected == CHIRP_METHOD_KAISER_BLUESTEIN ||
+    const bool short_bluestein = selected == CHIRP_METHOD_KAISER_BLUESTEIN_33 ||
+                                 selected == CHIRP_METHOD_HANN_BLUESTEIN_33;
+    const bool run_bluestein = dense_bluestein || short_bluestein ||
+                               selected == CHIRP_METHOD_KAISER_BLUESTEIN ||
                                selected == CHIRP_METHOD_HANN_BLUESTEIN;
     const bool run_czt33 = selected == CHIRP_METHOD_HANN_CZT_33 ||
                            selected == CHIRP_METHOD_KAISER_CZT_33;
     const uint32_t selected_window = run_czt33 ?
         (uint32_t)(selected == CHIRP_METHOD_KAISER_CZT_33) : run_bluestein ?
         (uint32_t)(selected == CHIRP_METHOD_KAISER_BLUESTEIN ||
-                   selected == CHIRP_METHOD_KAISER_BLUESTEIN_1024) :
+                   selected == CHIRP_METHOD_KAISER_BLUESTEIN_1024 ||
+                   selected == CHIRP_METHOD_KAISER_BLUESTEIN_33) :
         selected / CHIRP_METHODS_PER_WINDOW;
     const uint32_t first_window = compare_all ? 0u : selected_window;
     const uint32_t past_last_window = compare_all ? 2u : selected_window + 1u;
@@ -456,7 +460,8 @@ static bool chirp_dsp_process_impl(const uint16_t *samples, uint32_t count,
                 ((uint64_t)2u * slope_hz_s * min_range_mm * 1000u +
                  sound_speed_mm_s - 1u) / sound_speed_mm_s);
             const uint32_t points = dense_bluestein ?
-                CHIRP_BLUESTEIN_DENSE_POINTS : CHIRP_BLUESTEIN_POINTS;
+                CHIRP_BLUESTEIN_DENSE_POINTS :
+                (short_bluestein ? CHIRP_BLUESTEIN_33_POINTS : CHIRP_BLUESTEIN_POINTS);
             if (!chirp_bluestein_peak_with_points_millihz(chirp_baseband_iq,
                     window_q15, fft_rate_hz, signed_bin,
                     minimum_czt_beat, max_beat_millihz, points,
